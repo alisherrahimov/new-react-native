@@ -30,6 +30,9 @@ const TAG_TRUE: u64 = 0x7FF8_0000_0000_0003;
 const TAG_FALSE: u64 = 0x7FF8_0000_0000_0004;
 const TAG_TYPE_MASK: u64 = 0xFFFF_0000_0000_0000;
 const TAG_STRING: u64 = 0x7FFA_0000_0000_0000;
+const TAG_OBJECT: u64 = 0x7FFB_0000_0000_0000;
+const TAG_ARRAY: u64 = 0x7FFC_0000_0000_0000;
+const TAG_CLOSURE: u64 = 0x7FFD_0000_0000_0000;
 const PTR_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -97,10 +100,96 @@ extern "C" fn rt_typeof(val: u64) -> u64 {
         "boolean"
     } else if (val & TAG_TYPE_MASK) == TAG_STRING {
         "string"
+    } else if (val & TAG_TYPE_MASK) == TAG_OBJECT || (val & TAG_TYPE_MASK) == TAG_ARRAY {
+        "object"
+    } else if (val & TAG_TYPE_MASK) == TAG_CLOSURE {
+        "function"
     } else {
         "number"
     };
     box_string(type_str.to_string())
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Object/Array runtime helpers
+// ═══════════════════════════════════════════════════════════════════════════
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+
+/// Heap object: HashMap<String, u64> wrapped in Box
+type HeapObject = RefCell<HashMap<String, u64>>;
+/// Heap array: Vec<u64> wrapped in Box
+type HeapArray = RefCell<Vec<u64>>;
+
+extern "C" fn rt_new_object() -> u64 {
+    let obj = Box::new(RefCell::new(HashMap::<String, u64>::new()));
+    let ptr = Box::into_raw(obj) as u64;
+    TAG_OBJECT | (ptr & PTR_MASK)
+}
+
+extern "C" fn rt_set_field(obj: u64, field_ptr: u64, field_len: u64, value: u64) {
+    if (obj & TAG_TYPE_MASK) != TAG_OBJECT {
+        return;
+    }
+    let ptr = (obj & PTR_MASK) as *const HeapObject;
+    if ptr.is_null() {
+        return;
+    }
+    let field = unsafe {
+        let slice = std::slice::from_raw_parts(field_ptr as *const u8, field_len as usize);
+        std::str::from_utf8_unchecked(slice).to_string()
+    };
+    unsafe {
+        (*ptr).borrow_mut().insert(field, value);
+    }
+}
+
+extern "C" fn rt_get_field(obj: u64, field_ptr: u64, field_len: u64) -> u64 {
+    if (obj & TAG_TYPE_MASK) != TAG_OBJECT {
+        return TAG_UNDEFINED;
+    }
+    let ptr = (obj & PTR_MASK) as *const HeapObject;
+    if ptr.is_null() {
+        return TAG_UNDEFINED;
+    }
+    let field = unsafe {
+        let slice = std::slice::from_raw_parts(field_ptr as *const u8, field_len as usize);
+        std::str::from_utf8_unchecked(slice)
+    };
+    unsafe { (*ptr).borrow().get(field).copied().unwrap_or(TAG_UNDEFINED) }
+}
+
+extern "C" fn rt_new_array(
+    argc: u64,
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    a4: u64,
+    a5: u64,
+    a6: u64,
+    a7: u64,
+) -> u64 {
+    let args = [a0, a1, a2, a3, a4, a5, a6, a7];
+    let n = argc as usize;
+    let elements: Vec<u64> = args[..n.min(8)].to_vec();
+    let arr = Box::new(RefCell::new(elements));
+    let ptr = Box::into_raw(arr) as u64;
+    TAG_ARRAY | (ptr & PTR_MASK)
+}
+
+extern "C" fn rt_get_index(arr: u64, idx: u64) -> u64 {
+    if (arr & TAG_TYPE_MASK) != TAG_ARRAY {
+        return TAG_UNDEFINED;
+    }
+    let ptr = (arr & PTR_MASK) as *const HeapArray;
+    if ptr.is_null() {
+        return TAG_UNDEFINED;
+    }
+    // idx is NaN-boxed f64 — unbox it
+    let index = f64::from_bits(idx) as usize;
+    unsafe { (*ptr).borrow().get(index).copied().unwrap_or(TAG_UNDEFINED) }
 }
 
 /// Allocate a string on the heap and return NaN-boxed pointer
@@ -144,6 +233,29 @@ fn unbox_value(v: u64) -> Value {
         }
         return Value::Null;
     }
+    // Object pointer → format as [object]
+    if (v & TAG_TYPE_MASK) == TAG_OBJECT {
+        let ptr = (v & PTR_MASK) as *const HeapObject;
+        if !ptr.is_null() {
+            let map = unsafe { (*ptr).borrow() };
+            let fields: Vec<String> = map
+                .iter()
+                .map(|(k, v)| format!("{}: {}", k, format_value(&unbox_value(*v))))
+                .collect();
+            return Value::Str(Rc::new(format!("{{ {} }}", fields.join(", "))));
+        }
+        return Value::Null;
+    }
+    // Array pointer
+    if (v & TAG_TYPE_MASK) == TAG_ARRAY {
+        let ptr = (v & PTR_MASK) as *const HeapArray;
+        if !ptr.is_null() {
+            let arr = unsafe { (*ptr).borrow() };
+            let elems: Vec<String> = arr.iter().map(|v| format_value(&unbox_value(*v))).collect();
+            return Value::Str(Rc::new(format!("[{}]", elems.join(", "))));
+        }
+        return Value::Null;
+    }
     // Otherwise it's a raw f64
     Value::Number(f64::from_bits(v))
 }
@@ -174,6 +286,11 @@ pub struct NativeCompiler {
     rt_console_log: FuncId,
     rt_str_concat: FuncId,
     rt_typeof: FuncId,
+    rt_new_object: FuncId,
+    rt_set_field: FuncId,
+    rt_get_field: FuncId,
+    rt_new_array: FuncId,
+    rt_get_index: FuncId,
     /// String constants interned for the module lifetime
     string_pool: Vec<String>,
 }
@@ -208,6 +325,11 @@ impl NativeCompiler {
         builder.symbol("rt_console_log", rt_console_log as *const u8);
         builder.symbol("rt_str_concat", rt_str_concat as *const u8);
         builder.symbol("rt_typeof", rt_typeof as *const u8);
+        builder.symbol("rt_new_object", rt_new_object as *const u8);
+        builder.symbol("rt_set_field", rt_set_field as *const u8);
+        builder.symbol("rt_get_field", rt_get_field as *const u8);
+        builder.symbol("rt_new_array", rt_new_array as *const u8);
+        builder.symbol("rt_get_index", rt_get_index as *const u8);
 
         let mut module = JITModule::new(builder);
 
@@ -231,11 +353,51 @@ impl NativeCompiler {
         sig.returns.push(AbiParam::new(types::I64));
         let rt_typeof = module.declare_function("rt_typeof", Linkage::Import, &sig)?;
 
+        // Declare: rt_new_object() -> i64
+        let mut sig = module.make_signature();
+        sig.returns.push(AbiParam::new(types::I64));
+        let rt_new_object = module.declare_function("rt_new_object", Linkage::Import, &sig)?;
+
+        // Declare: rt_set_field(obj: i64, field_ptr: i64, field_len: i64, value: i64)
+        let mut sig = module.make_signature();
+        for _ in 0..4 {
+            sig.params.push(AbiParam::new(types::I64));
+        }
+        let rt_set_field = module.declare_function("rt_set_field", Linkage::Import, &sig)?;
+
+        // Declare: rt_get_field(obj: i64, field_ptr: i64, field_len: i64) -> i64
+        let mut sig = module.make_signature();
+        for _ in 0..3 {
+            sig.params.push(AbiParam::new(types::I64));
+        }
+        sig.returns.push(AbiParam::new(types::I64));
+        let rt_get_field = module.declare_function("rt_get_field", Linkage::Import, &sig)?;
+
+        // Declare: rt_new_array(argc: i64, a0..a7: i64) -> i64
+        let mut sig = module.make_signature();
+        for _ in 0..9 {
+            sig.params.push(AbiParam::new(types::I64));
+        }
+        sig.returns.push(AbiParam::new(types::I64));
+        let rt_new_array = module.declare_function("rt_new_array", Linkage::Import, &sig)?;
+
+        // Declare: rt_get_index(arr: i64, idx: i64) -> i64
+        let mut sig = module.make_signature();
+        sig.params.push(AbiParam::new(types::I64));
+        sig.params.push(AbiParam::new(types::I64));
+        sig.returns.push(AbiParam::new(types::I64));
+        let rt_get_index = module.declare_function("rt_get_index", Linkage::Import, &sig)?;
+
         Ok(Self {
             module,
             rt_console_log,
             rt_str_concat,
             rt_typeof,
+            rt_new_object,
+            rt_set_field,
+            rt_get_field,
+            rt_new_array,
+            rt_get_index,
             string_pool: Vec::new(),
         })
     }
