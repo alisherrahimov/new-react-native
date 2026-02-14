@@ -1,0 +1,11 @@
+[package]
+name = "tsac-ir"
+version = "0.1.0"
+edition = "2021"
+description = "TS-Aware typed IR: lowering, optimization passes (escape analysis, inlining, DCE)"
+
+[dependencies]
+tsac-parser = { path = "../tsac-parser" }
+tsac-types = { path = "../tsac-types" }
+anyhow.workspace = true
+thiserror.workspace = true

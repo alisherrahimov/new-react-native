@@ -1,0 +1,17 @@
+[package]
+name = "tsac-parser"
+version = "0.1.0"
+edition = "2021"
+description = "TS-Aware parser: SWC-based TypeScript/JSX parser that preserves type annotations"
+
+[dependencies]
+swc_ecma_parser.workspace = true
+swc_ecma_ast.workspace = true
+swc_common.workspace = true
+swc_atoms.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+pretty_assertions = "1.4"

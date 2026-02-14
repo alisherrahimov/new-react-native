@@ -1,0 +1,11 @@
+[package]
+name = "tsac-infer"
+version = "0.1.0"
+edition = "2021"
+description = "TS-Aware type inference: local inference, control-flow narrowing, generic instantiation"
+
+[dependencies]
+tsac-parser = { path = "../tsac-parser" }
+tsac-types = { path = "../tsac-types" }
+anyhow.workspace = true
+thiserror.workspace = true

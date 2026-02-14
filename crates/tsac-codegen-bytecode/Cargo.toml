@@ -1,0 +1,12 @@
+[package]
+name = "tsac-codegen-bytecode"
+version = "0.1.0"
+edition = "2021"
+description = "TS-Aware bytecode codegen: IR → .tbc typed bytecode (debug builds)"
+
+[dependencies]
+tsac-ir = { path = "../tsac-ir" }
+tsac-parser = { path = "../tsac-parser" }
+tsac-types = { path = "../tsac-types" }
+anyhow.workspace = true
+thiserror.workspace = true

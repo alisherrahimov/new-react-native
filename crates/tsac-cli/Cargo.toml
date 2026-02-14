@@ -1,0 +1,23 @@
+[package]
+name = "tsac-cli"
+version = "0.1.0"
+edition = "2021"
+description = "TS-Aware CLI: parse, check, build, dev server"
+
+[[bin]]
+name = "tsac"
+path = "src/main.rs"
+
+[dependencies]
+tsac-parser = { path = "../tsac-parser" }
+tsac-infer = { path = "../tsac-infer" }
+tsac-vm = { path = "../tsac-vm" }
+tsac-runtime = { path = "../tsac-runtime" }
+tsac-types = { path = "../tsac-types" }
+tsac-ir = { path = "../tsac-ir" }
+tsac-codegen-bytecode = { path = "../tsac-codegen-bytecode" }
+tsac-codegen-native = { path = "../tsac-codegen-native" }
+clap.workspace = true
+anyhow.workspace = true
+colored.workspace = true
+serde_json.workspace = true

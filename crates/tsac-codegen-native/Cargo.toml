@@ -1,0 +1,18 @@
+[package]
+name = "tsac-codegen-native"
+version = "0.1.0"
+edition = "2021"
+description = "TS-Aware native codegen: IR → ARM64/x86_64 via Cranelift JIT"
+
+[dependencies]
+tsac-ir = { path = "../tsac-ir" }
+tsac-types = { path = "../tsac-types" }
+tsac-runtime = { path = "../tsac-runtime" }
+anyhow.workspace = true
+thiserror.workspace = true
+cranelift-codegen.workspace = true
+cranelift-frontend.workspace = true
+cranelift-module.workspace = true
+cranelift-jit.workspace = true
+cranelift-native.workspace = true
+target-lexicon.workspace = true

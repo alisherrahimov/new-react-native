@@ -1,0 +1,36 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/tsac-parser",
+    "crates/tsac-infer",
+    "crates/tsac-types",
+    "crates/tsac-ir",
+    "crates/tsac-codegen-bytecode",
+    "crates/tsac-codegen-native",
+    "crates/tsac-runtime",
+    "crates/tsac-vm",
+    "crates/tsac-cli",
+]
+
+[workspace.dependencies]
+# SWC (compatible set for swc_ecma_parser 33.0.1)
+swc_ecma_parser = "33.0.1"
+swc_ecma_ast = "20.0.1"
+swc_common = "18.0.1"
+swc_atoms = "9.0.0"
+
+# Common
+anyhow = "1.0.101"
+thiserror = "2.0.18"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+clap = { version = "4.5.58", features = ["derive"] }
+colored = "2.0.0"
+
+# Cranelift JIT
+cranelift-codegen = "0.128.3"
+cranelift-frontend = "0.128.3"
+cranelift-module = "0.128.3"
+cranelift-jit = "0.128.3"
+cranelift-native = "0.128.3"
+target-lexicon = "0.13"

@@ -1,0 +1,11 @@
+[package]
+name = "tsac-types"
+version = "0.1.0"
+edition = "2021"
+description = "TS-Aware type system: struct layouts, monomorphization, calling conventions"
+
+[dependencies]
+tsac-parser = { path = "../tsac-parser" }
+anyhow.workspace = true
+thiserror.workspace = true
+serde.workspace = true

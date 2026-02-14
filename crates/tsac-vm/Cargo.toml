@@ -1,0 +1,13 @@
+[package]
+name = "tsac-vm"
+version = "0.1.0"
+edition = "2021"
+description = "TS-Aware bytecode VM: typed interpreter for dev mode + hot reload"
+
+[dependencies]
+tsac-runtime = { path = "../tsac-runtime" }
+tsac-codegen-bytecode = { path = "../tsac-codegen-bytecode" }
+tsac-ir = { path = "../tsac-ir" }
+tsac-parser = { path = "../tsac-parser" }
+anyhow.workspace = true
+thiserror.workspace = true

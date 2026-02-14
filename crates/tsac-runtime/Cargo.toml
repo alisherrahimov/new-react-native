@@ -1,0 +1,9 @@
+[package]
+name = "tsac-runtime"
+version = "0.1.0"
+edition = "2021"
+description = "TS-Aware runtime: typed GC, string runtime, async event loop, JSI bridge"
+
+[dependencies]
+anyhow.workspace = true
+thiserror.workspace = true
