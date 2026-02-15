@@ -143,36 +143,40 @@ TypeScript gives us **type information that Hermes throws away**. tsac uses thes
 - [x] `.bind()`, `.call()`, `.apply()`
 - [x] Prototype chain (`instanceof` operator)
 
-### 1.2 — Promises & Async/Await ⬜
+### 1.2 — Promises & Async/Await 🟡
 
 **Priority: P0 | Effort: ~2 weeks**
 
-- [ ] `Promise` constructor, `.then()`, `.catch()`, `.finally()`
-- [ ] Microtask queue (promise resolution ordering)
-- [ ] `async` functions (return implicit Promise)
-- [ ] `await` expressions (state machine desugaring)
+- [x] `Promise.resolve()`, `Promise.reject()`
+- [x] `.then()`, `.catch()`, `.finally()`
+- [x] Microtask queue (promise resolution ordering)
+- [x] `async` functions (return implicit Promise)
+- [x] `await` expressions (synchronous promise extraction)
+- [ ] `Promise` constructor
 - [ ] `Promise.all()`, `Promise.race()`, `Promise.allSettled()`
-- [ ] `Promise.resolve()`, `Promise.reject()`
 
-### 1.3 — Event Loop ⬜
+### 1.3 — Event Loop 🟡
 
 **Priority: P0 | Effort: ~1 week**
 
-- [ ] Main run loop (poll events → execute microtasks → execute macrotasks)
-- [ ] `setTimeout` / `clearTimeout`
-- [ ] `setInterval` / `clearInterval`
+- [x] Main run loop (poll events → execute microtasks → execute macrotasks)
+- [x] `setTimeout` / `clearTimeout`
+- [x] `setInterval` / `clearInterval`
 - [ ] `setImmediate` / `queueMicrotask`
 - [ ] Integration with native run loop (CFRunLoop on iOS)
 
-### 1.4 — Garbage Collector ⬜
+### 1.4 — Memory Management (ARC) 🟡
 
-**Priority: P0 | Effort: ~3 weeks**
+**Priority: P0 | Effort: ~2 weeks**
 
-- [ ] Root set tracking (stack variables, globals, closures)
-- [ ] Mark-and-sweep GC (or tracing GC)
-- [ ] Handle weak references (`WeakRef`, `WeakMap`, `WeakSet`)
-- [ ] GC-safe stack maps for Cranelift-compiled code
-- [ ] Configurable GC triggers (heap pressure, allocation count)
+_Reference counting (like Swift's ARC) — deterministic, no GC pauses, perfect for 60fps mobile UI._
+
+- [x] Add `rc: u32` field to all heap structs (`RcObject`, `RcArray`, `RcString`, `ClosureObj`, `RtPromise`)
+- [x] Implement `rt_retain(ptr)` / `rt_release(ptr)` runtime functions
+- [x] Free heap objects when refcount reaches 0 (recursive child release)
+- [ ] Emit retain/release in IR for value copies, assignments, and scope exits
+- [ ] Handle `WeakRef` (non-owning references, no refcount increment)
+- [ ] Cycle detector (backup sweep for reference cycles like `a.b = b; b.a = a`)
 
 ### 1.5 — Missing Operators & Expressions 🟡
 
@@ -241,20 +245,25 @@ TypeScript gives us **type information that Hermes throws away**. tsac uses thes
 - [x] `Number.parseInt/parseFloat`
 - [x] `Number.isNaN/isFinite`
 
-### 2.7 — Collections ⬜
+### 2.7 — Collections ✅
 
-`Map`, `Set`, `WeakMap`, `WeakSet`
+- [x] `Map` (new, get, set, has, delete, size, clear)
+- [x] `Set` (new, add, has, delete, size, clear)
+- [ ] `WeakMap`, `WeakSet`
 
-### 2.7 — Date 🟡
+### 2.8 — Date ✅
 
 - [x] `Date.now()`
-- [ ] `new Date()`, formatting methods
+- [x] `new Date()`, `new Date(ms)`
+- [x] `getTime`, `getFullYear`, `getMonth`, `getDate`, `getHours`, `getMinutes`, `getSeconds`
+- [x] `toISOString()`
 
-### 2.8 — RegExp ⬜
+### 2.9 — RegExp 🟡
 
-Regex literals, `.test()`, `.exec()`, String regex methods
+- [x] `new RegExp()`, `.test()`, `.exec()`
+- [ ] Regex literals, String regex methods (`.match`)
 
-### 2.9 — TypedArrays ⬜
+### 2.10 — TypedArrays ⬜
 
 `ArrayBuffer`, `Uint8Array`, `Float64Array`, etc.
 
@@ -264,17 +273,24 @@ Regex literals, `.test()`, `.exec()`, String regex methods
 
 > The C++ interface that connects tsac to React Native's native layer.
 
-### 3.1 — JSI Runtime ⬜
+### 3.1 — JSI Runtime 🟡
 
-Implement `facebook::jsi::Runtime` (~40 virtual methods) backed by tsac
+Implement `facebook::jsi::Runtime` (~50 virtual methods) backed by tsac
 
-### 3.2 — JSI Value Conversions ⬜
+- [x] `TsacRuntime` C++ shim (all virtual methods scaffolded)
+- [x] Rust FFI bridge (handle table, NaN-boxing, eval pipeline)
+- [x] Compiles to `libtsac_jsi.a` static library
+- [x] Full `jsi::Value` ↔ handle conversion
+- [x] Host function registry
 
-`jsi::Value` ↔ tsac NaN-boxed `u64`, String/Object/Array/Function wrappers
+### 3.2 — JSI Value Conversions ✅
 
-### 3.3 — Host Functions & Objects ⬜
+`jsi::Value` ↔ tsac NaN-boxed `u64` — `handleToValue` / `valueToHandle` in C++
 
-Native → JS callable functions, host objects with property access
+### 3.3 — Host Functions & Objects ✅
+
+- [x] `createFunctionFromHostFunction` + `call` (host function registry)
+- [x] Host objects with property access (`createObject(HostObject)`, `get`/`set` dispatch)
 
 ### 3.4 — TurboModules Support ⬜
 
@@ -284,8 +300,9 @@ CodeGen'd TurboModule specs, sync/async native calls
 
 ## Phase 4: React Native Integration
 
-- [ ] Build tsac as `.a`/`.dylib`/`.so` library
-- [ ] CocoaPods + Gradle integration
+- [x] Build tsac as `.a` static library (130MB, includes Cranelift)
+- [x] CocoaPods podspec (`tsac-jsi.podspec`) with cargo cross-compile script
+- [x] `TsacRuntimeFactory.h/.mm` for AppDelegate integration
 - [ ] `react-native-tsac` npm package
 - [ ] Replace Hermes in RN build pipeline
 - [ ] Source map + debugging support

@@ -1224,6 +1224,30 @@ impl IRBuilder {
                         });
                         return dst;
                     }
+
+                    // Check for global timer functions
+                    if name == "setTimeout"
+                        || name == "setInterval"
+                        || name == "clearTimeout"
+                        || name == "clearInterval"
+                    {
+                        let func_idx = if let Some(&idx) = self.builtin_indices.get(name) {
+                            idx
+                        } else {
+                            let idx = self.func_indices.len() as u32
+                                + 1
+                                + self.builtin_indices.len() as u32;
+                            self.builtin_indices.insert(name.to_string(), idx);
+                            idx
+                        };
+                        let dst = self.alloc_reg();
+                        self.emit(IRInst::CallDirect {
+                            dst,
+                            func_idx,
+                            args: arg_regs,
+                        });
+                        return dst;
+                    }
                 }
 
                 // Check if it's a builtin method call (console.log, Math.floor, etc.)
@@ -1358,6 +1382,99 @@ impl IRBuilder {
                         });
                         return dst;
                     }
+
+                    // Check for .test(), .exec() on regex values
+                    if property == "test" || property == "exec" {
+                        let obj_reg = self.lower_expr(object);
+                        let builtin_name = format!("RegExp.{}", property);
+                        let idx = if let Some(&idx) = self.builtin_indices.get(&builtin_name) {
+                            idx
+                        } else {
+                            let idx = self.func_indices.len() as u32
+                                + 1
+                                + self.builtin_indices.len() as u32;
+                            self.builtin_indices.insert(builtin_name.clone(), idx);
+                            idx
+                        };
+                        // regex.test(string) → CallDirect(RegExp.test, [regex, string])
+                        let mut call_args = vec![obj_reg];
+                        call_args.extend(arg_regs.iter().take(1));
+                        let dst = self.alloc_reg();
+                        self.emit(IRInst::CallDirect {
+                            dst,
+                            func_idx: idx,
+                            args: call_args,
+                        });
+                        return dst;
+                    }
+
+                    // Check for Map/Set method calls
+                    let map_set_methods = ["set", "get", "has", "delete", "size", "clear", "add"];
+                    if map_set_methods.contains(&property.as_str()) {
+                        let obj_reg = self.lower_expr(object);
+                        // Determine prefix based on method
+                        let prefix = if property == "add" {
+                            "Set"
+                        } else if property == "get" || property == "set" {
+                            "Map"
+                        } else {
+                            // has, delete, size, clear work on both Map and Set
+                            // We use a combined prefix that codegen will handle
+                            "Collection"
+                        };
+                        let builtin_name = format!("{}.{}", prefix, property);
+                        let idx = if let Some(&idx) = self.builtin_indices.get(&builtin_name) {
+                            idx
+                        } else {
+                            let idx = self.func_indices.len() as u32
+                                + 1
+                                + self.builtin_indices.len() as u32;
+                            self.builtin_indices.insert(builtin_name.clone(), idx);
+                            idx
+                        };
+                        let mut call_args = vec![obj_reg];
+                        call_args.extend(arg_regs);
+                        let dst = self.alloc_reg();
+                        self.emit(IRInst::CallDirect {
+                            dst,
+                            func_idx: idx,
+                            args: call_args,
+                        });
+                        return dst;
+                    }
+
+                    // Check for Date method calls
+                    let date_methods = [
+                        "getTime",
+                        "getFullYear",
+                        "getMonth",
+                        "getDate",
+                        "getHours",
+                        "getMinutes",
+                        "getSeconds",
+                        "toISOString",
+                    ];
+                    if date_methods.contains(&property.as_str()) {
+                        let obj_reg = self.lower_expr(object);
+                        let builtin_name = format!("Date.{}", property);
+                        let idx = if let Some(&idx) = self.builtin_indices.get(&builtin_name) {
+                            idx
+                        } else {
+                            let idx = self.func_indices.len() as u32
+                                + 1
+                                + self.builtin_indices.len() as u32;
+                            self.builtin_indices.insert(builtin_name.clone(), idx);
+                            idx
+                        };
+                        let call_args = vec![obj_reg];
+                        let dst = self.alloc_reg();
+                        self.emit(IRInst::CallDirect {
+                            dst,
+                            func_idx: idx,
+                            args: call_args,
+                        });
+                        return dst;
+                    }
                 }
 
                 // Check if it's an instance method call (obj.method())
@@ -1447,6 +1564,27 @@ impl IRBuilder {
                 dst
             }
             TypedExpr::MemberAccess { object, property } => {
+                // Intercept .size on Map/Set → Collection.size builtin
+                if property == "size" {
+                    let obj_reg = self.lower_expr(object);
+                    let builtin_name = "Collection.size".to_string();
+                    let idx = if let Some(&idx) = self.builtin_indices.get(&builtin_name) {
+                        idx
+                    } else {
+                        let idx =
+                            self.func_indices.len() as u32 + 1 + self.builtin_indices.len() as u32;
+                        self.builtin_indices.insert(builtin_name.clone(), idx);
+                        idx
+                    };
+                    let dst = self.alloc_reg();
+                    self.emit(IRInst::CallDirect {
+                        dst,
+                        func_idx: idx,
+                        args: vec![obj_reg],
+                    });
+                    return dst;
+                }
+
                 let obj = self.lower_expr(object);
                 let dst = self.alloc_reg();
                 self.emit(IRInst::GetField {
@@ -1526,15 +1664,7 @@ impl IRBuilder {
             }
             TypedExpr::Await(inner) => {
                 // Lower await: call __await(promise) → extract resolved value
-                eprintln!(
-                    "[IR Await] lowering await expression, current_block={}",
-                    self.current_block
-                );
                 let inner_reg = self.lower_expr(inner);
-                eprintln!(
-                    "[IR Await] inner_reg={:?}, current_block={}",
-                    inner_reg, self.current_block
-                );
                 let builtin_name = "__await".to_string();
                 let idx = if let Some(&idx) = self.builtin_indices.get(&builtin_name) {
                     idx
@@ -1545,20 +1675,11 @@ impl IRBuilder {
                     idx
                 };
                 let dst = self.alloc_reg();
-                eprintln!("[IR Await] emitting CallDirect __await idx={} dst={:?} args=[{:?}] to block={}", idx, dst, inner_reg, self.current_block);
-                eprintln!(
-                    "[IR Await] block has {} instructions before emit",
-                    self.blocks[self.current_block as usize].instructions.len()
-                );
                 self.emit(IRInst::CallDirect {
                     dst,
                     func_idx: idx,
                     args: vec![inner_reg],
                 });
-                eprintln!(
-                    "[IR Await] block has {} instructions after emit",
-                    self.blocks[self.current_block as usize].instructions.len()
-                );
                 dst
             }
             TypedExpr::Spread(inner) => self.lower_expr(inner),
@@ -1617,6 +1738,30 @@ impl IRBuilder {
                 } else {
                     "<anonymous>".to_string()
                 };
+
+                // Special handling for builtin constructors
+                if class_name == "RegExp"
+                    || class_name == "Map"
+                    || class_name == "Set"
+                    || class_name == "Date"
+                    || class_name == "Promise"
+                {
+                    let builtin_name = format!("{}.new", class_name);
+                    let func_idx = if let Some(&idx) = self.builtin_indices.get(&builtin_name) {
+                        idx
+                    } else {
+                        let idx =
+                            self.func_indices.len() as u32 + 1 + self.builtin_indices.len() as u32;
+                        self.builtin_indices.insert(builtin_name, idx);
+                        idx
+                    };
+                    self.emit(IRInst::CallDirect {
+                        dst,
+                        func_idx,
+                        args: arg_regs,
+                    });
+                    return dst;
+                }
 
                 // Create the instance and track its class type
                 self.emit(IRInst::NewInstance {

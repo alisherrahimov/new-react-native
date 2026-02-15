@@ -10,6 +10,7 @@ members = [
     "crates/tsac-runtime",
     "crates/tsac-vm",
     "crates/tsac-cli",
+    "crates/tsac-jsi",
 ]
 
 [workspace.dependencies]

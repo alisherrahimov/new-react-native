@@ -1,0 +1,15 @@
+[package]
+name = "tsac-jsi"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+tsac-parser = { path = "../tsac-parser" }
+tsac-ir = { path = "../tsac-ir" }
+tsac-codegen-native = { path = "../tsac-codegen-native" }
+
+[build-dependencies]
+cc = "1"

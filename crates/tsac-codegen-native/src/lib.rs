@@ -35,6 +35,10 @@ const TAG_OBJECT: u64 = 0x7FFB_0000_0000_0000;
 const TAG_ARRAY: u64 = 0x7FFC_0000_0000_0000;
 const TAG_CLOSURE: u64 = 0x7FFD_0000_0000_0000;
 const TAG_PROMISE: u64 = 0x7FFE_0000_0000_0000;
+const TAG_REGEX: u64 = 0x7FF9_0000_0000_0000;
+const TAG_MAP: u64 = 0x7FF1_0000_0000_0000;
+const TAG_SET: u64 = 0x7FF2_0000_0000_0000;
+const TAG_DATE: u64 = 0x7FF3_0000_0000_0000;
 const PTR_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -106,6 +110,13 @@ extern "C" fn rt_typeof(val: u64) -> u64 {
         "object"
     } else if (val & TAG_TYPE_MASK) == TAG_CLOSURE {
         "function"
+    } else if (val & TAG_TYPE_MASK) == TAG_REGEX {
+        "object" // typeof /regex/ === "object" in JS
+    } else if (val & TAG_TYPE_MASK) == TAG_MAP
+        || (val & TAG_TYPE_MASK) == TAG_SET
+        || (val & TAG_TYPE_MASK) == TAG_DATE
+    {
+        "object"
     } else {
         "number"
     };
@@ -116,18 +127,228 @@ extern "C" fn rt_typeof(val: u64) -> u64 {
 // Object/Array runtime helpers
 // ═══════════════════════════════════════════════════════════════════════════
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-/// Heap object: HashMap<String, u64> wrapped in Box
-type HeapObject = RefCell<HashMap<String, u64>>;
-/// Heap array: Vec<u64> wrapped in Box
-type HeapArray = RefCell<Vec<u64>>;
+/// Global allocation counters for memory leak detection
+static ALLOC_COUNT: AtomicUsize = AtomicUsize::new(0);
+static FREE_COUNT: AtomicUsize = AtomicUsize::new(0);
 
-extern "C" fn rt_new_object() -> u64 {
-    let obj = Box::new(RefCell::new(HashMap::<String, u64>::new()));
+// ─── ARC-managed heap types ────────────────────────────────────────────────
+
+/// Refcounted heap object: HashMap<String, u64>
+#[repr(C)]
+struct RcObject {
+    rc: u32,
+    data: RefCell<HashMap<String, u64>>,
+}
+
+/// Refcounted heap array: Vec<u64>
+#[repr(C)]
+struct RcArray {
+    rc: u32,
+    data: RefCell<Vec<u64>>,
+}
+
+/// Refcounted heap string
+#[repr(C)]
+struct RcString {
+    rc: u32,
+    data: String,
+}
+
+// Deref impls so existing code can transparently access inner data
+impl std::ops::Deref for RcObject {
+    type Target = RefCell<HashMap<String, u64>>;
+    fn deref(&self) -> &Self::Target {
+        &self.data
+    }
+}
+
+impl std::ops::DerefMut for RcObject {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.data
+    }
+}
+
+impl std::ops::Deref for RcArray {
+    type Target = RefCell<Vec<u64>>;
+    fn deref(&self) -> &Self::Target {
+        &self.data
+    }
+}
+
+impl std::ops::DerefMut for RcArray {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.data
+    }
+}
+
+impl std::ops::Deref for RcString {
+    type Target = String;
+    fn deref(&self) -> &Self::Target {
+        &self.data
+    }
+}
+
+impl Clone for RcString {
+    fn clone(&self) -> Self {
+        RcString {
+            rc: 1,
+            data: self.data.clone(),
+        }
+    }
+}
+
+impl std::fmt::Display for RcString {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.data.fmt(f)
+    }
+}
+
+// Keep type aliases for backward compat in cast patterns
+type HeapObject = RcObject;
+type HeapArray = RcArray;
+
+// ─── ARC retain / release ──────────────────────────────────────────────────
+
+/// Increment refcount of a NaN-boxed heap value. No-op for non-heap values.
+extern "C" fn rt_retain(val: u64) -> u64 {
+    let tag = val & TAG_TYPE_MASK;
+    match tag {
+        t if t == TAG_STRING
+            || t == TAG_OBJECT
+            || t == TAG_ARRAY
+            || t == TAG_CLOSURE
+            || t == TAG_PROMISE =>
+        {
+            let ptr = (val & PTR_MASK) as *mut u32; // rc is first field in all Rc* structs
+            if !ptr.is_null() {
+                unsafe {
+                    *ptr += 1;
+                }
+            }
+        }
+        _ => {} // numbers, booleans, null, undefined — no-op
+    }
+    val
+}
+
+/// Decrement refcount. When it reaches 0, free the heap object.
+extern "C" fn rt_release(val: u64) {
+    let tag = val & TAG_TYPE_MASK;
+    match tag {
+        t if t == TAG_STRING
+            || t == TAG_OBJECT
+            || t == TAG_ARRAY
+            || t == TAG_CLOSURE
+            || t == TAG_PROMISE =>
+        {
+            let ptr = (val & PTR_MASK) as *mut u32;
+            if !ptr.is_null() {
+                unsafe {
+                    if *ptr > 0 {
+                        *ptr -= 1;
+                        if *ptr == 0 {
+                            free_heap_value(val);
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Free a heap-allocated value and recursively release its children.
+unsafe fn free_heap_value(val: u64) {
+    let tag = val & TAG_TYPE_MASK;
+    let raw = (val & PTR_MASK) as *mut u8;
+    match tag {
+        t if t == TAG_OBJECT => {
+            let obj = Box::from_raw(raw as *mut RcObject);
+            // Release all values stored in the object
+            for v in obj.borrow().values() {
+                rt_release(*v);
+            }
+            drop(obj);
+        }
+        t if t == TAG_ARRAY => {
+            let arr = Box::from_raw(raw as *mut RcArray);
+            // Release all elements
+            for v in arr.borrow().iter() {
+                rt_release(*v);
+            }
+            drop(arr);
+        }
+        t if t == TAG_STRING => {
+            drop(Box::from_raw(raw as *mut RcString));
+        }
+        t if t == TAG_CLOSURE => {
+            let clo = Box::from_raw(raw as *mut ClosureObj);
+            // Release captured values
+            for v in &clo.captures {
+                rt_release(*v);
+            }
+            drop(clo);
+        }
+        t if t == TAG_PROMISE => {
+            drop(Box::from_raw(raw as *mut RtPromise));
+        }
+        _ => {}
+    }
+    FREE_COUNT.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Print memory stats at program exit
+extern "C" fn rt_print_mem_stats() {
+    let allocs = ALLOC_COUNT.load(Ordering::Relaxed);
+    let frees = FREE_COUNT.load(Ordering::Relaxed);
+    if allocs > 0 || frees > 0 {
+        eprintln!(
+            "  • Memory: {} allocs, {} frees, {} leaked",
+            allocs,
+            frees,
+            allocs.saturating_sub(frees)
+        );
+    }
+}
+
+// ─── Allocation helpers (create with rc=1) ─────────────────────────────────
+
+/// Allocate a new RcObject with rc=1
+fn alloc_object(map: HashMap<String, u64>) -> u64 {
+    ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
+    let obj = Box::new(RcObject {
+        rc: 1,
+        data: RefCell::new(map),
+    });
     let ptr = Box::into_raw(obj) as u64;
     TAG_OBJECT | (ptr & PTR_MASK)
+}
+
+/// Allocate a new RcArray with rc=1
+fn alloc_array(vec: Vec<u64>) -> u64 {
+    ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
+    let arr = Box::new(RcArray {
+        rc: 1,
+        data: RefCell::new(vec),
+    });
+    let ptr = Box::into_raw(arr) as u64;
+    TAG_ARRAY | (ptr & PTR_MASK)
+}
+
+/// Allocate a new RcString with rc=1
+fn alloc_rc_string(s: String) -> u64 {
+    ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
+    let boxed = Box::new(RcString { rc: 1, data: s });
+    let ptr = Box::into_raw(boxed) as u64;
+    TAG_STRING | (ptr & PTR_MASK)
+}
+
+extern "C" fn rt_new_object() -> u64 {
+    alloc_object(HashMap::new())
 }
 
 /// Object.keys(obj) → returns an array of key strings
@@ -135,49 +356,35 @@ extern "C" fn rt_object_keys(obj: u64) -> u64 {
     if (obj & TAG_TYPE_MASK) != TAG_OBJECT {
         // Return empty array for non-objects
         let arr: Vec<u64> = Vec::new();
-        let arr_box = Box::new(RefCell::new(arr));
-        let ptr = Box::into_raw(arr_box) as u64;
-        return TAG_ARRAY | (ptr & PTR_MASK);
+        return alloc_array(arr);
     }
     let ptr = (obj & PTR_MASK) as *const HeapObject;
     let keys: Vec<u64> = unsafe {
         (*ptr)
             .borrow()
             .keys()
-            .map(|k| {
-                let s = Box::new(k.clone());
-                let s_ptr = Box::into_raw(s) as u64;
-                TAG_STRING | (s_ptr & PTR_MASK)
-            })
+            .map(|k| alloc_rc_string(k.clone()))
             .collect()
     };
-    let arr_box = Box::new(RefCell::new(keys));
-    let arr_ptr = Box::into_raw(arr_box) as u64;
-    TAG_ARRAY | (arr_ptr & PTR_MASK)
+    alloc_array(keys)
 }
 
 /// Object.values(obj) → returns an array of values
 extern "C" fn rt_object_values(obj: u64) -> u64 {
     if (obj & TAG_TYPE_MASK) != TAG_OBJECT {
         let arr: Vec<u64> = Vec::new();
-        let arr_box = Box::new(RefCell::new(arr));
-        let ptr = Box::into_raw(arr_box) as u64;
-        return TAG_ARRAY | (ptr & PTR_MASK);
+        return alloc_array(arr);
     }
     let ptr = (obj & PTR_MASK) as *const HeapObject;
     let values: Vec<u64> = unsafe { (*ptr).borrow().values().cloned().collect() };
-    let arr_box = Box::new(RefCell::new(values));
-    let arr_ptr = Box::into_raw(arr_box) as u64;
-    TAG_ARRAY | (arr_ptr & PTR_MASK)
+    alloc_array(values)
 }
 
 /// Object.entries(obj) → returns an array of [key, value] pairs
 extern "C" fn rt_object_entries(obj: u64) -> u64 {
     if (obj & TAG_TYPE_MASK) != TAG_OBJECT {
         let arr: Vec<u64> = Vec::new();
-        let arr_box = Box::new(RefCell::new(arr));
-        let ptr = Box::into_raw(arr_box) as u64;
-        return TAG_ARRAY | (ptr & PTR_MASK);
+        return alloc_array(arr);
     }
     let ptr = (obj & PTR_MASK) as *const HeapObject;
     let entries: Vec<u64> = unsafe {
@@ -190,15 +397,11 @@ extern "C" fn rt_object_entries(obj: u64) -> u64 {
                 let k_val = TAG_STRING | (k_ptr & PTR_MASK);
                 // Create a 2-element array [key, value]
                 let pair = vec![k_val, *v];
-                let pair_box = Box::new(RefCell::new(pair));
-                let pair_ptr = Box::into_raw(pair_box) as u64;
-                TAG_ARRAY | (pair_ptr & PTR_MASK)
+                alloc_array(pair)
             })
             .collect()
     };
-    let arr_box = Box::new(RefCell::new(entries));
-    let arr_ptr = Box::into_raw(arr_box) as u64;
-    TAG_ARRAY | (arr_ptr & PTR_MASK)
+    alloc_array(entries)
 }
 
 /// Object.assign(target, source) → copies properties from source to target, returns target
@@ -234,7 +437,7 @@ extern "C" fn rt_json_stringify(val: u64) -> u64 {
             return "false".to_string();
         }
         if (v & TAG_TYPE_MASK) == TAG_STRING {
-            let ptr = (v & PTR_MASK) as *const String;
+            let ptr = (v & PTR_MASK) as *const RcString;
             if !ptr.is_null() {
                 let s = unsafe { &*ptr };
                 // Escape special characters
@@ -290,7 +493,7 @@ extern "C" fn rt_json_parse(val: u64) -> u64 {
     if (val & TAG_TYPE_MASK) != TAG_STRING {
         return TAG_UNDEFINED;
     }
-    let ptr = (val & PTR_MASK) as *const String;
+    let ptr = (val & PTR_MASK) as *const RcString;
     if ptr.is_null() {
         return TAG_UNDEFINED;
     }
@@ -406,13 +609,11 @@ extern "C" fn rt_json_parse(val: u64) -> u64 {
 
     fn parse_object(bytes: &[u8], pos: &mut usize) -> u64 {
         *pos += 1; // skip {
-        let map: HeapObject = RefCell::new(HashMap::new());
+        let mut map = HashMap::new();
         skip_ws(bytes, pos);
         if *pos < bytes.len() && bytes[*pos] == b'}' {
             *pos += 1;
-            let obj = Box::new(map);
-            let ptr = Box::into_raw(obj) as u64;
-            return TAG_OBJECT | (ptr & PTR_MASK);
+            return alloc_object(map);
         }
         loop {
             skip_ws(bytes, pos);
@@ -434,7 +635,7 @@ extern "C" fn rt_json_parse(val: u64) -> u64 {
                 *pos += 1;
             }
             let value = parse_value(bytes, pos);
-            map.borrow_mut().insert(key, value);
+            map.insert(key, value);
             skip_ws(bytes, pos);
             if *pos < bytes.len() && bytes[*pos] == b',' {
                 *pos += 1;
@@ -446,9 +647,7 @@ extern "C" fn rt_json_parse(val: u64) -> u64 {
         if *pos < bytes.len() && bytes[*pos] == b'}' {
             *pos += 1;
         }
-        let obj = Box::new(map);
-        let ptr = Box::into_raw(obj) as u64;
-        TAG_OBJECT | (ptr & PTR_MASK)
+        alloc_object(map)
     }
 
     fn parse_array(bytes: &[u8], pos: &mut usize) -> u64 {
@@ -457,9 +656,7 @@ extern "C" fn rt_json_parse(val: u64) -> u64 {
         skip_ws(bytes, pos);
         if *pos < bytes.len() && bytes[*pos] == b']' {
             *pos += 1;
-            let arr = Box::new(RefCell::new(elements));
-            let ptr = Box::into_raw(arr) as u64;
-            return TAG_ARRAY | (ptr & PTR_MASK);
+            return alloc_array(elements);
         }
         loop {
             let value = parse_value(bytes, pos);
@@ -475,9 +672,7 @@ extern "C" fn rt_json_parse(val: u64) -> u64 {
         if *pos < bytes.len() && bytes[*pos] == b']' {
             *pos += 1;
         }
-        let arr = Box::new(RefCell::new(elements));
-        let ptr = Box::into_raw(arr) as u64;
-        TAG_ARRAY | (ptr & PTR_MASK)
+        alloc_array(elements)
     }
 
     parse_value(bytes, &mut pos)
@@ -499,6 +694,140 @@ extern "C" fn rt_date_now() -> u64 {
         .unwrap_or_default();
     let ms = now.as_millis() as f64;
     ms.to_bits()
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Date object support
+// ═══════════════════════════════════════════════════════════════════════════
+
+struct RcDate {
+    rc: usize,
+    timestamp_ms: f64,
+}
+
+/// new Date() or new Date(ms)
+extern "C" fn rt_date_new(arg_count: u64, ms_val: u64) -> u64 {
+    ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
+    let timestamp_ms = if arg_count == 0 {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
+        now.as_millis() as f64
+    } else {
+        f64::from_bits(ms_val)
+    };
+    let d = Box::new(RcDate {
+        rc: 1,
+        timestamp_ms,
+    });
+    let ptr = Box::into_raw(d) as u64;
+    TAG_DATE | (ptr & PTR_MASK)
+}
+
+/// Date.getTime() → ms as f64
+extern "C" fn rt_date_get_time(date_val: u64) -> u64 {
+    if (date_val & TAG_TYPE_MASK) != TAG_DATE {
+        return f64::NAN.to_bits();
+    }
+    let ptr = (date_val & PTR_MASK) as *const RcDate;
+    if ptr.is_null() {
+        return f64::NAN.to_bits();
+    }
+    let d = unsafe { &*ptr };
+    d.timestamp_ms.to_bits()
+}
+
+// Helper: decompose timestamp_ms into (year, month, day, hours, minutes, seconds)
+fn decompose_timestamp(ms: f64) -> (i32, u32, u32, u32, u32, u32) {
+    let total_secs = (ms / 1000.0).floor() as i64;
+    let secs_in_day: i64 = 86400;
+    let mut days = total_secs.div_euclid(secs_in_day);
+    let time_of_day = total_secs.rem_euclid(secs_in_day) as u32;
+    let hours = time_of_day / 3600;
+    let minutes = (time_of_day % 3600) / 60;
+    let seconds = time_of_day % 60;
+
+    // Days since epoch (1970-01-01) to (year, month, day)
+    // Algorithm from Howard Hinnant's civil_from_days
+    days += 719468;
+    let era = if days >= 0 { days } else { days - 146096 } / 146097;
+    let doe = (days - era * 146097) as u32; // day of era [0, 146096]
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365; // year of era
+    let y = (yoe as i64 + era * 400) as i32;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // day of year [0, 365]
+    let mp = (5 * doy + 2) / 153; // [0, 11]
+    let d = doy - (153 * mp + 2) / 5 + 1; // day [1, 31]
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }; // month [1, 12]
+    let year = if m <= 2 { y + 1 } else { y };
+    (year, m, d, hours, minutes, seconds)
+}
+
+extern "C" fn rt_date_get_full_year(date_val: u64) -> u64 {
+    if (date_val & TAG_TYPE_MASK) != TAG_DATE {
+        return f64::NAN.to_bits();
+    }
+    let d = unsafe { &*((date_val & PTR_MASK) as *const RcDate) };
+    let (year, _, _, _, _, _) = decompose_timestamp(d.timestamp_ms);
+    (year as f64).to_bits()
+}
+
+extern "C" fn rt_date_get_month(date_val: u64) -> u64 {
+    if (date_val & TAG_TYPE_MASK) != TAG_DATE {
+        return f64::NAN.to_bits();
+    }
+    let d = unsafe { &*((date_val & PTR_MASK) as *const RcDate) };
+    let (_, month, _, _, _, _) = decompose_timestamp(d.timestamp_ms);
+    ((month - 1) as f64).to_bits() // JS months are 0-indexed
+}
+
+extern "C" fn rt_date_get_date(date_val: u64) -> u64 {
+    if (date_val & TAG_TYPE_MASK) != TAG_DATE {
+        return f64::NAN.to_bits();
+    }
+    let d = unsafe { &*((date_val & PTR_MASK) as *const RcDate) };
+    let (_, _, day, _, _, _) = decompose_timestamp(d.timestamp_ms);
+    (day as f64).to_bits()
+}
+
+extern "C" fn rt_date_get_hours(date_val: u64) -> u64 {
+    if (date_val & TAG_TYPE_MASK) != TAG_DATE {
+        return f64::NAN.to_bits();
+    }
+    let d = unsafe { &*((date_val & PTR_MASK) as *const RcDate) };
+    let (_, _, _, hours, _, _) = decompose_timestamp(d.timestamp_ms);
+    (hours as f64).to_bits()
+}
+
+extern "C" fn rt_date_get_minutes(date_val: u64) -> u64 {
+    if (date_val & TAG_TYPE_MASK) != TAG_DATE {
+        return f64::NAN.to_bits();
+    }
+    let d = unsafe { &*((date_val & PTR_MASK) as *const RcDate) };
+    let (_, _, _, _, minutes, _) = decompose_timestamp(d.timestamp_ms);
+    (minutes as f64).to_bits()
+}
+
+extern "C" fn rt_date_get_seconds(date_val: u64) -> u64 {
+    if (date_val & TAG_TYPE_MASK) != TAG_DATE {
+        return f64::NAN.to_bits();
+    }
+    let d = unsafe { &*((date_val & PTR_MASK) as *const RcDate) };
+    let (_, _, _, _, _, seconds) = decompose_timestamp(d.timestamp_ms);
+    (seconds as f64).to_bits()
+}
+
+extern "C" fn rt_date_to_iso_string(date_val: u64) -> u64 {
+    if (date_val & TAG_TYPE_MASK) != TAG_DATE {
+        return TAG_UNDEFINED;
+    }
+    let d = unsafe { &*((date_val & PTR_MASK) as *const RcDate) };
+    let (year, month, day, hours, minutes, seconds) = decompose_timestamp(d.timestamp_ms);
+    let ms_frac = ((d.timestamp_ms % 1000.0).abs()) as u32;
+    let iso = format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",
+        year, month, day, hours, minutes, seconds, ms_frac
+    );
+    box_string(iso)
 }
 
 /// Number.parseInt(str) → NaN-boxed f64
@@ -568,15 +897,13 @@ extern "C" fn rt_array_from(val: u64) -> u64 {
     let tag = val & TAG_TYPE_MASK;
     if tag == TAG_STRING {
         // String → array of single-character strings
-        let sp = (val & PTR_MASK) as *const String;
+        let sp = (val & PTR_MASK) as *const RcString;
         if sp.is_null() {
             return TAG_ARRAY;
         }
         let s = unsafe { &*sp };
         let chars: Vec<u64> = s.chars().map(|c| box_string(c.to_string())).collect();
-        let arr = Box::new(RefCell::new(chars));
-        let ptr = Box::into_raw(arr) as u64;
-        TAG_ARRAY | (ptr & PTR_MASK)
+        alloc_array(chars)
     } else if tag == TAG_ARRAY {
         // Array → shallow clone
         let ap = (val & PTR_MASK) as *const HeapArray;
@@ -584,14 +911,10 @@ extern "C" fn rt_array_from(val: u64) -> u64 {
             return TAG_ARRAY;
         }
         let cloned = unsafe { (*ap).borrow().clone() };
-        let arr = Box::new(RefCell::new(cloned));
-        let ptr = Box::into_raw(arr) as u64;
-        TAG_ARRAY | (ptr & PTR_MASK)
+        alloc_array(cloned)
     } else {
         // Return empty array for unsupported types
-        let arr = Box::new(RefCell::new(Vec::<u64>::new()));
-        let ptr = Box::into_raw(arr) as u64;
-        TAG_ARRAY | (ptr & PTR_MASK)
+        alloc_array(Vec::<u64>::new())
     }
 }
 
@@ -642,7 +965,7 @@ extern "C" fn rt_get_field(obj: u64, field_ptr: u64, field_len: u64) -> u64 {
 
     // Handle .length on strings
     if tag == TAG_STRING && field == "length" {
-        let ptr = (obj & PTR_MASK) as *const String;
+        let ptr = (obj & PTR_MASK) as *const RcString;
         if !ptr.is_null() {
             let len = unsafe { (&*ptr).len() };
             return (len as f64).to_bits();
@@ -658,7 +981,14 @@ extern "C" fn rt_get_field(obj: u64, field_ptr: u64, field_len: u64) -> u64 {
     if ptr.is_null() {
         return TAG_UNDEFINED;
     }
-    unsafe { (*ptr).borrow().get(field).copied().unwrap_or(TAG_UNDEFINED) }
+    unsafe {
+        (*ptr)
+            .data
+            .borrow()
+            .get(field)
+            .copied()
+            .unwrap_or(TAG_UNDEFINED)
+    }
 }
 
 extern "C" fn rt_new_array(
@@ -675,9 +1005,7 @@ extern "C" fn rt_new_array(
     let args = [a0, a1, a2, a3, a4, a5, a6, a7];
     let n = argc as usize;
     let elements: Vec<u64> = args[..n.min(8)].to_vec();
-    let arr = Box::new(RefCell::new(elements));
-    let ptr = Box::into_raw(arr) as u64;
-    TAG_ARRAY | (ptr & PTR_MASK)
+    alloc_array(elements)
 }
 
 extern "C" fn rt_get_index(arr: u64, idx: u64) -> u64 {
@@ -690,7 +1018,14 @@ extern "C" fn rt_get_index(arr: u64, idx: u64) -> u64 {
     }
     // idx is NaN-boxed f64 — unbox it
     let index = f64::from_bits(idx) as usize;
-    unsafe { (*ptr).borrow().get(index).copied().unwrap_or(TAG_UNDEFINED) }
+    unsafe {
+        (*ptr)
+            .data
+            .borrow()
+            .get(index)
+            .copied()
+            .unwrap_or(TAG_UNDEFINED)
+    }
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -820,9 +1155,7 @@ extern "C" fn rt_call_method(
                     };
                     let sliced: Vec<u64> = arr_ref[start..end.min(arr_ref.len())].to_vec();
                     drop(arr_ref);
-                    let new_arr = Box::new(RefCell::new(sliced));
-                    let new_ptr = Box::into_raw(new_arr) as u64;
-                    TAG_ARRAY | (new_ptr & PTR_MASK)
+                    alloc_array(sliced)
                 }
                 METHOD_CONCAT => {
                     if argc >= 1 && (a0 & TAG_TYPE_MASK) == TAG_ARRAY {
@@ -831,9 +1164,7 @@ extern "C" fn rt_call_method(
                         if !other_ptr.is_null() {
                             new_elems.extend(unsafe { (*other_ptr).borrow().iter() });
                         }
-                        let new_arr = Box::new(RefCell::new(new_elems));
-                        let new_ptr = Box::into_raw(new_arr) as u64;
-                        TAG_ARRAY | (new_ptr & PTR_MASK)
+                        alloc_array(new_elems)
                     } else {
                         obj
                     }
@@ -866,9 +1197,7 @@ extern "C" fn rt_call_method(
                         let result = rt_call_closure(callback, 2, *elem, idx_val, 0, 0, 0, 0, 0, 0);
                         results.push(result);
                     }
-                    let new_arr = Box::new(RefCell::new(results));
-                    let new_ptr = Box::into_raw(new_arr) as u64;
-                    TAG_ARRAY | (new_ptr & PTR_MASK)
+                    alloc_array(results)
                 }
                 METHOD_FILTER => {
                     let callback = a0;
@@ -890,9 +1219,7 @@ extern "C" fn rt_call_method(
                             results.push(*elem);
                         }
                     }
-                    let new_arr = Box::new(RefCell::new(results));
-                    let new_ptr = Box::into_raw(new_arr) as u64;
-                    TAG_ARRAY | (new_ptr & PTR_MASK)
+                    alloc_array(results)
                 }
                 METHOD_REDUCE => {
                     let callback = a0;
@@ -1045,9 +1372,7 @@ extern "C" fn rt_call_method(
                     }
                     drop(arr_ref);
                     // Return array of removed elements
-                    let new_arr = Box::new(RefCell::new(removed));
-                    let new_ptr = Box::into_raw(new_arr) as u64;
-                    TAG_ARRAY | (new_ptr & PTR_MASK)
+                    alloc_array(removed)
                 }
                 METHOD_FLAT => {
                     // flat(depth=1): flatten one level
@@ -1074,9 +1399,7 @@ extern "C" fn rt_call_method(
                     for elem in elements {
                         flatten_array(elem, depth, &mut result);
                     }
-                    let new_arr = Box::new(RefCell::new(result));
-                    let new_ptr = Box::into_raw(new_arr) as u64;
-                    TAG_ARRAY | (new_ptr & PTR_MASK)
+                    alloc_array(result)
                 }
                 METHOD_TOSTRING => {
                     let arr_ref = unsafe { (*ptr).borrow() };
@@ -1085,9 +1408,9 @@ extern "C" fn rt_call_method(
                         .map(|&v| {
                             let tag = v & TAG_TYPE_MASK;
                             if tag == TAG_STRING {
-                                let sp = (v & PTR_MASK) as *const String;
+                                let sp = (v & PTR_MASK) as *const RcString;
                                 if !sp.is_null() {
-                                    unsafe { (*sp).clone() }
+                                    unsafe { (*sp).data.clone() }
                                 } else {
                                     String::new()
                                 }
@@ -1113,7 +1436,7 @@ extern "C" fn rt_call_method(
             }
         }
         TAG_STRING => {
-            let str_ptr = (obj & PTR_MASK) as *const String;
+            let str_ptr = (obj & PTR_MASK) as *const RcString;
             if str_ptr.is_null() {
                 return TAG_UNDEFINED;
             }
@@ -1173,9 +1496,7 @@ extern "C" fn rt_call_method(
                     let sep = unbox_to_string(a0);
                     let parts: Vec<u64> =
                         s.split(&sep).map(|p| box_string(p.to_string())).collect();
-                    let arr_box = Box::new(RefCell::new(parts));
-                    let arr_ptr = Box::into_raw(arr_box) as u64;
-                    TAG_ARRAY | (arr_ptr & PTR_MASK)
+                    alloc_array(parts)
                 }
                 METHOD_REPLACE => {
                     let search = unbox_to_string(a0);
@@ -1222,9 +1543,9 @@ extern "C" fn rt_call_method(
                         box_string(s.to_string())
                     } else {
                         let pad_str = if argc >= 2 && (a1 & TAG_TYPE_MASK) == TAG_STRING {
-                            let pad_ptr = (a1 & PTR_MASK) as *const String;
+                            let pad_ptr = (a1 & PTR_MASK) as *const RcString;
                             if !pad_ptr.is_null() {
-                                unsafe { &*pad_ptr }.clone()
+                                unsafe { (*pad_ptr).data.clone() }
                             } else {
                                 " ".to_string()
                             }
@@ -1237,7 +1558,7 @@ extern "C" fn rt_call_method(
                             padding.push_str(&pad_str);
                         }
                         padding.truncate(pad_needed);
-                        box_string(format!("{}{}", padding, s))
+                        box_string(format!("{}{}", padding, &*s))
                     }
                 }
                 METHOD_PADEND => {
@@ -1246,9 +1567,9 @@ extern "C" fn rt_call_method(
                         box_string(s.to_string())
                     } else {
                         let pad_str = if argc >= 2 && (a1 & TAG_TYPE_MASK) == TAG_STRING {
-                            let pad_ptr = (a1 & PTR_MASK) as *const String;
+                            let pad_ptr = (a1 & PTR_MASK) as *const RcString;
                             if !pad_ptr.is_null() {
-                                unsafe { &*pad_ptr }.clone()
+                                unsafe { (*pad_ptr).data.clone() }
                             } else {
                                 " ".to_string()
                             }
@@ -1289,9 +1610,7 @@ fn unbox_to_string(val: u64) -> String {
 
 /// Helper: box a Rust String into a NaN-boxed TAG_STRING value
 fn box_string(s: String) -> u64 {
-    let boxed = Box::new(s);
-    let ptr = Box::into_raw(boxed) as u64;
-    TAG_STRING | (ptr & PTR_MASK)
+    alloc_rc_string(s)
 }
 
 /// Map method name to method ID constant
@@ -1338,7 +1657,9 @@ fn method_name_to_id(name: &str) -> u64 {
 }
 
 /// A closure object on the heap: function pointer + captured values
+#[repr(C)]
 struct ClosureObj {
+    rc: u32,
     func_ptr: *const u8,
     captures: Vec<u64>,
 }
@@ -1366,7 +1687,9 @@ extern "C" fn rt_make_closure(
     let args = [c0, c1, c2, c3, c4, c5, c6, c7];
     let n = cap_count as usize;
     let captures: Vec<u64> = args[..n.min(8)].to_vec();
+    ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
     let obj = Box::new(ClosureObj {
+        rc: 1,
         func_ptr: func_ptr as *const u8,
         captures,
     });
@@ -1474,7 +1797,9 @@ const PROMISE_FULFILLED: u8 = 1;
 const PROMISE_REJECTED: u8 = 2;
 
 /// Runtime Promise object — heap-allocated
+#[repr(C)]
 struct RtPromise {
+    rc: u32,
     state: u8,
     value: u64, // NaN-boxed resolved value or rejection reason
     /// Pending callbacks: (onFulfilled_closure, onRejected_closure, child_promise_ptr)
@@ -1540,7 +1865,9 @@ fn reject_promise(promise: &mut RtPromise, reason: u64) {
 
 /// Promise.resolve(value) — creates an immediately fulfilled promise
 extern "C" fn rt_promise_resolve(value: u64) -> u64 {
+    ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
     let promise = Box::new(RtPromise {
+        rc: 1,
         state: PROMISE_FULFILLED,
         value,
         callbacks: Vec::new(),
@@ -1551,7 +1878,9 @@ extern "C" fn rt_promise_resolve(value: u64) -> u64 {
 
 /// Promise.reject(reason) — creates an immediately rejected promise
 extern "C" fn rt_promise_reject(reason: u64) -> u64 {
+    ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
     let promise = Box::new(RtPromise {
+        rc: 1,
         state: PROMISE_REJECTED,
         value: reason,
         callbacks: Vec::new(),
@@ -1578,7 +1907,9 @@ extern "C" fn rt_promise_then(promise_val: u64, on_fulfilled: u64) -> u64 {
     let promise = unsafe { &mut *ptr };
 
     // Create child promise for chaining
+    ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
     let child = Box::new(RtPromise {
+        rc: 1,
         state: PROMISE_PENDING,
         value: TAG_UNDEFINED,
         callbacks: Vec::new(),
@@ -1626,7 +1957,9 @@ extern "C" fn rt_promise_catch(promise_val: u64, on_rejected: u64) -> u64 {
     }
     let promise = unsafe { &mut *ptr };
 
+    ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
     let child = Box::new(RtPromise {
+        rc: 1,
         state: PROMISE_PENDING,
         value: TAG_UNDEFINED,
         callbacks: Vec::new(),
@@ -1674,7 +2007,9 @@ extern "C" fn rt_promise_finally(promise_val: u64, on_finally: u64) -> u64 {
     }
     let promise = unsafe { &mut *ptr };
 
+    ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
     let child = Box::new(RtPromise {
+        rc: 1,
         state: PROMISE_PENDING,
         value: TAG_UNDEFINED,
         callbacks: Vec::new(),
@@ -1706,15 +2041,16 @@ extern "C" fn rt_promise_all(array_val: u64) -> u64 {
     if (array_val & TAG_TYPE_MASK) != TAG_ARRAY {
         return rt_promise_resolve(array_val);
     }
-    let arr_ptr = (array_val & PTR_MASK) as *const Vec<u64>;
+    let arr_ptr = (array_val & PTR_MASK) as *const RcArray;
     if arr_ptr.is_null() {
         return rt_promise_resolve(array_val);
     }
     let arr = unsafe { &*arr_ptr };
+    let data = arr.data.borrow();
 
     // Collect resolved values
-    let mut results: Vec<u64> = Vec::with_capacity(arr.len());
-    for &item in arr {
+    let mut results: Vec<u64> = Vec::with_capacity(data.len());
+    for &item in data.iter() {
         if (item & TAG_TYPE_MASK) == TAG_PROMISE {
             let p_ptr = (item & PTR_MASK) as *const RtPromise;
             if !p_ptr.is_null() {
@@ -1732,7 +2068,203 @@ extern "C" fn rt_promise_all(array_val: u64) -> u64 {
         }
     }
 
-    let result_arr = Box::new(results);
+    ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
+    let result_arr = Box::new(RcArray {
+        rc: 1,
+        data: RefCell::new(results),
+    });
+    let result_ptr = Box::into_raw(result_arr);
+    let result_tagged = TAG_ARRAY | (result_ptr as u64 & PTR_MASK);
+    rt_promise_resolve(result_tagged)
+}
+
+/// Thread-local for passing promise pointer to resolve/reject trampolines
+thread_local! {
+    static PROMISE_CTOR_PTR: Cell<*mut RtPromise> = Cell::new(std::ptr::null_mut());
+}
+
+/// Trampoline: called by executor as `resolve(value)` — resolves the promise being constructed
+extern "C" fn _promise_resolve_trampoline(value: u64) -> u64 {
+    PROMISE_CTOR_PTR.with(|cell| {
+        let ptr = cell.get();
+        if !ptr.is_null() {
+            let promise = unsafe { &mut *ptr };
+            resolve_promise(promise, value);
+        }
+    });
+    TAG_UNDEFINED
+}
+
+/// Trampoline: called by executor as `reject(reason)` — rejects the promise being constructed
+extern "C" fn _promise_reject_trampoline(reason: u64) -> u64 {
+    PROMISE_CTOR_PTR.with(|cell| {
+        let ptr = cell.get();
+        if !ptr.is_null() {
+            let promise = unsafe { &mut *ptr };
+            reject_promise(promise, reason);
+        }
+    });
+    TAG_UNDEFINED
+}
+
+/// new Promise(executor) — creates a promise and calls executor(resolve, reject) synchronously
+extern "C" fn rt_promise_new(executor: u64) -> u64 {
+    ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
+    let promise = Box::new(RtPromise {
+        rc: 1,
+        state: PROMISE_PENDING,
+        value: TAG_UNDEFINED,
+        callbacks: Vec::new(),
+    });
+    let promise_ptr = Box::into_raw(promise);
+    let promise_tagged = TAG_PROMISE | (promise_ptr as u64 & PTR_MASK);
+
+    // Set the thread-local so trampolines can find this promise
+    PROMISE_CTOR_PTR.with(|cell| {
+        cell.set(promise_ptr);
+    });
+
+    // Create resolve closure: wraps _promise_resolve_trampoline
+    let resolve_closure = rt_make_closure(
+        _promise_resolve_trampoline as *const u8 as u64,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+    );
+
+    // Create reject closure: wraps _promise_reject_trampoline
+    let reject_closure = rt_make_closure(
+        _promise_reject_trampoline as *const u8 as u64,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+    );
+
+    // Call executor(resolve, reject) synchronously
+    if (executor & TAG_TYPE_MASK) == TAG_CLOSURE {
+        rt_call_closure(
+            executor,
+            2,
+            resolve_closure,
+            reject_closure,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        );
+    }
+
+    // Clear thread-local
+    PROMISE_CTOR_PTR.with(|cell| {
+        cell.set(std::ptr::null_mut());
+    });
+
+    promise_tagged
+}
+
+/// Promise.race(array) → Promise that settles with the first settled value
+extern "C" fn rt_promise_race(array_val: u64) -> u64 {
+    if (array_val & TAG_TYPE_MASK) != TAG_ARRAY {
+        return rt_promise_resolve(array_val);
+    }
+    let arr_ptr = (array_val & PTR_MASK) as *const RcArray;
+    if arr_ptr.is_null() {
+        return rt_promise_resolve(array_val);
+    }
+    let arr = unsafe { &*arr_ptr };
+    let data = arr.data.borrow();
+
+    for &item in data.iter() {
+        if (item & TAG_TYPE_MASK) == TAG_PROMISE {
+            let p_ptr = (item & PTR_MASK) as *const RtPromise;
+            if !p_ptr.is_null() {
+                let p = unsafe { &*p_ptr };
+                if p.state == PROMISE_FULFILLED {
+                    return rt_promise_resolve(p.value);
+                } else if p.state == PROMISE_REJECTED {
+                    return rt_promise_reject(p.value);
+                }
+            }
+        } else {
+            return rt_promise_resolve(item);
+        }
+    }
+
+    rt_promise_resolve(TAG_UNDEFINED)
+}
+
+/// Promise.allSettled(array) → Promise with array of {status, value/reason} objects
+extern "C" fn rt_promise_all_settled(array_val: u64) -> u64 {
+    if (array_val & TAG_TYPE_MASK) != TAG_ARRAY {
+        return rt_promise_resolve(array_val);
+    }
+    let arr_ptr = (array_val & PTR_MASK) as *const RcArray;
+    if arr_ptr.is_null() {
+        return rt_promise_resolve(array_val);
+    }
+    let arr = unsafe { &*arr_ptr };
+    let data = arr.data.borrow();
+
+    let mut results: Vec<u64> = Vec::with_capacity(data.len());
+    for &item in data.iter() {
+        if (item & TAG_TYPE_MASK) == TAG_PROMISE {
+            let p_ptr = (item & PTR_MASK) as *const RtPromise;
+            if !p_ptr.is_null() {
+                let p = unsafe { &*p_ptr };
+                let obj_val = rt_new_object();
+                let (status_str, val_key, val_val) = if p.state == PROMISE_REJECTED {
+                    ("rejected", "reason", p.value)
+                } else {
+                    ("fulfilled", "value", p.value)
+                };
+                rt_set_field(
+                    obj_val,
+                    "status".as_ptr() as u64,
+                    6,
+                    box_string(status_str.to_string()),
+                );
+                rt_set_field(
+                    obj_val,
+                    val_key.as_ptr() as u64,
+                    val_key.len() as u64,
+                    val_val,
+                );
+                results.push(obj_val);
+            } else {
+                results.push(TAG_UNDEFINED);
+            }
+        } else {
+            let obj_val = rt_new_object();
+            rt_set_field(
+                obj_val,
+                "status".as_ptr() as u64,
+                6,
+                box_string("fulfilled".to_string()),
+            );
+            rt_set_field(obj_val, "value".as_ptr() as u64, 5, item);
+            results.push(obj_val);
+        }
+    }
+
+    ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
+    let result_arr = Box::new(RcArray {
+        rc: 1,
+        data: RefCell::new(results),
+    });
     let result_ptr = Box::into_raw(result_arr);
     let result_tagged = TAG_ARRAY | (result_ptr as u64 & PTR_MASK);
     rt_promise_resolve(result_tagged)
@@ -1754,21 +2286,10 @@ extern "C" fn rt_drain_microtasks() -> u64 {
 
 /// Await expression: extract resolved value from a promise, or pass through non-promises
 extern "C" fn rt_await(val: u64) -> u64 {
-    eprintln!(
-        "[rt_await] val={:#018x} tag_mask={:#018x} TAG_PROMISE={:#018x}",
-        val,
-        val & TAG_TYPE_MASK,
-        TAG_PROMISE
-    );
     if (val & TAG_TYPE_MASK) == TAG_PROMISE {
         let ptr = (val & PTR_MASK) as *const RtPromise;
-        eprintln!("[rt_await] IS promise, ptr={:?}", ptr);
         if !ptr.is_null() {
             let promise = unsafe { &*ptr };
-            eprintln!(
-                "[rt_await] state={} value={:#018x}",
-                promise.state, promise.value
-            );
             if promise.state == PROMISE_FULFILLED {
                 return promise.value;
             } else if promise.state == PROMISE_REJECTED {
@@ -1777,7 +2298,6 @@ extern "C" fn rt_await(val: u64) -> u64 {
             return TAG_UNDEFINED;
         }
     }
-    eprintln!("[rt_await] NOT a promise, returning as-is");
     val
 }
 
@@ -1816,6 +2336,541 @@ extern "C" fn rt_math_random() -> u64 {
     })
 }
 
+// ═══════════════════════════════════════════════════════════════════════════
+// Event loop: setTimeout / setInterval / clearTimeout / clearInterval
+// ═══════════════════════════════════════════════════════════════════════════
+
+use std::time::Instant;
+
+struct Timer {
+    id: u64,
+    callback: u64, // closure value (NaN-boxed)
+    delay_ms: f64,
+    is_interval: bool,
+    cancelled: bool,
+    scheduled_at: Instant,
+}
+
+static NEXT_TIMER_ID: AtomicU64 = AtomicU64::new(1);
+static TIMER_QUEUE: Mutex<Vec<Timer>> = Mutex::new(Vec::new());
+
+/// setTimeout(callback, delayMs) → timerId
+extern "C" fn rt_set_timeout(callback: u64, delay: u64) -> u64 {
+    let delay_ms = f64::from_bits(delay);
+    let id = NEXT_TIMER_ID.fetch_add(1, Ordering::Relaxed);
+    if let Ok(mut queue) = TIMER_QUEUE.lock() {
+        queue.push(Timer {
+            id,
+            callback,
+            delay_ms,
+            is_interval: false,
+            cancelled: false,
+            scheduled_at: Instant::now(),
+        });
+    }
+    // Return timer ID as f64
+    (id as f64).to_bits()
+}
+
+/// setInterval(callback, delayMs) → timerId
+extern "C" fn rt_set_interval(callback: u64, delay: u64) -> u64 {
+    let delay_ms = f64::from_bits(delay);
+    let id = NEXT_TIMER_ID.fetch_add(1, Ordering::Relaxed);
+    if let Ok(mut queue) = TIMER_QUEUE.lock() {
+        queue.push(Timer {
+            id,
+            callback,
+            delay_ms,
+            is_interval: true,
+            cancelled: false,
+            scheduled_at: Instant::now(),
+        });
+    }
+    (id as f64).to_bits()
+}
+
+/// clearTimeout(id)
+extern "C" fn rt_clear_timeout(id_val: u64) -> u64 {
+    let id = f64::from_bits(id_val) as u64;
+    if let Ok(mut queue) = TIMER_QUEUE.lock() {
+        for timer in queue.iter_mut() {
+            if timer.id == id {
+                timer.cancelled = true;
+            }
+        }
+    }
+    TAG_UNDEFINED
+}
+
+/// clearInterval(id) — same implementation as clearTimeout
+extern "C" fn rt_clear_interval(id_val: u64) -> u64 {
+    rt_clear_timeout(id_val)
+}
+
+/// Run the event loop: process timers and microtasks until nothing is pending.
+extern "C" fn rt_run_event_loop() -> u64 {
+    use std::thread;
+    use std::time::Duration;
+
+    loop {
+        // 1. Drain microtasks first
+        rt_drain_microtasks();
+
+        // 2. Check for ready timers
+        let mut ready_callbacks: Vec<u64> = Vec::new();
+        let mut has_pending = false;
+
+        if let Ok(mut queue) = TIMER_QUEUE.lock() {
+            // Remove cancelled timers
+            queue.retain(|t| !t.cancelled);
+
+            let now = Instant::now();
+            let mut reschedule: Vec<Timer> = Vec::new();
+
+            let mut i = 0;
+            while i < queue.len() {
+                let elapsed = now.duration_since(queue[i].scheduled_at).as_millis() as f64;
+                if elapsed >= queue[i].delay_ms {
+                    let timer = queue.remove(i);
+                    ready_callbacks.push(timer.callback);
+                    // Reschedule intervals
+                    if timer.is_interval {
+                        reschedule.push(Timer {
+                            id: timer.id,
+                            callback: timer.callback,
+                            delay_ms: timer.delay_ms,
+                            is_interval: true,
+                            cancelled: false,
+                            scheduled_at: now,
+                        });
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+
+            queue.extend(reschedule);
+            has_pending = !queue.is_empty();
+        }
+
+        // 3. Execute ready callbacks
+        for cb in ready_callbacks {
+            if (cb & TAG_TYPE_MASK) == TAG_CLOSURE {
+                invoke_closure_with_arg(cb, TAG_UNDEFINED);
+            }
+        }
+
+        // 4. Drain microtasks that callbacks may have enqueued
+        rt_drain_microtasks();
+
+        // 5. If no more timers pending, we're done
+        if !has_pending {
+            break;
+        }
+
+        // 6. Sleep briefly to avoid busy-wait
+        thread::sleep(Duration::from_millis(1));
+    }
+    TAG_UNDEFINED
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// RegExp support
+// ═══════════════════════════════════════════════════════════════════════════
+
+struct RcRegex {
+    rc: usize,
+    regex: regex::Regex,
+    source: String,
+    flags: String,
+}
+
+/// Create a new RegExp: rt_regex_new(pattern: string, flags: string) → regex handle
+extern "C" fn rt_regex_new(pattern: u64, flags_val: u64) -> u64 {
+    let pat = if (pattern & TAG_TYPE_MASK) == TAG_STRING {
+        let ptr = (pattern & PTR_MASK) as *const RcString;
+        if ptr.is_null() {
+            return TAG_NULL;
+        }
+        unsafe { &*ptr }.data.clone()
+    } else {
+        String::new()
+    };
+
+    let flags_str = if (flags_val & TAG_TYPE_MASK) == TAG_STRING {
+        let ptr = (flags_val & PTR_MASK) as *const RcString;
+        if ptr.is_null() {
+            String::new()
+        } else {
+            unsafe { &*ptr }.data.clone()
+        }
+    } else {
+        String::new()
+    };
+
+    // Convert JS flags to Rust regex syntax
+    let mut regex_pat = String::new();
+    if flags_str.contains('i') {
+        regex_pat.push_str("(?i)");
+    }
+    if flags_str.contains('s') {
+        regex_pat.push_str("(?s)");
+    }
+    if flags_str.contains('m') {
+        regex_pat.push_str("(?m)");
+    }
+    regex_pat.push_str(&pat);
+
+    match regex::Regex::new(&regex_pat) {
+        Ok(re) => {
+            ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
+            let obj = Box::new(RcRegex {
+                rc: 1,
+                regex: re,
+                source: pat,
+                flags: flags_str,
+            });
+            let ptr = Box::into_raw(obj) as u64;
+            TAG_REGEX | (ptr & PTR_MASK)
+        }
+        Err(_) => TAG_NULL,
+    }
+}
+
+/// RegExp.test(string) → boolean
+extern "C" fn rt_regex_test(regex_val: u64, str_val: u64) -> u64 {
+    if (regex_val & TAG_TYPE_MASK) != TAG_REGEX {
+        return TAG_FALSE;
+    }
+    let re_ptr = (regex_val & PTR_MASK) as *const RcRegex;
+    if re_ptr.is_null() {
+        return TAG_FALSE;
+    }
+    let re = unsafe { &*re_ptr };
+
+    let s = if (str_val & TAG_TYPE_MASK) == TAG_STRING {
+        let ptr = (str_val & PTR_MASK) as *const RcString;
+        if ptr.is_null() {
+            return TAG_FALSE;
+        }
+        unsafe { &*ptr }.data.as_str()
+    } else {
+        return TAG_FALSE;
+    };
+
+    if re.regex.is_match(s) {
+        TAG_TRUE
+    } else {
+        TAG_FALSE
+    }
+}
+
+/// RegExp.exec(string) → array of matches or null
+extern "C" fn rt_regex_exec(regex_val: u64, str_val: u64) -> u64 {
+    if (regex_val & TAG_TYPE_MASK) != TAG_REGEX {
+        return TAG_NULL;
+    }
+    let re_ptr = (regex_val & PTR_MASK) as *const RcRegex;
+    if re_ptr.is_null() {
+        return TAG_NULL;
+    }
+    let re = unsafe { &*re_ptr };
+
+    let s = if (str_val & TAG_TYPE_MASK) == TAG_STRING {
+        let ptr = (str_val & PTR_MASK) as *const RcString;
+        if ptr.is_null() {
+            return TAG_NULL;
+        }
+        unsafe { &*ptr }.data.clone()
+    } else {
+        return TAG_NULL;
+    };
+
+    match re.regex.captures(&s) {
+        Some(caps) => {
+            let mut results = Vec::new();
+            for i in 0..caps.len() {
+                match caps.get(i) {
+                    Some(m) => results.push(box_string(m.as_str().to_string())),
+                    None => results.push(TAG_UNDEFINED),
+                }
+            }
+            // Create array from matches
+            let arr = Box::new(RcArray {
+                rc: 1,
+                data: RefCell::new(results),
+            });
+            ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
+            let ptr = Box::into_raw(arr) as u64;
+            TAG_ARRAY | (ptr & PTR_MASK)
+        }
+        None => TAG_NULL,
+    }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Value equality helper for Map/Set key comparisons
+// ═══════════════════════════════════════════════════════════════════════════
+
+/// Compare two NaN-boxed values for equality, with string content comparison.
+/// For string values, dereferences the heap pointers and compares the actual
+/// string data. For all other types, does raw u64 bit comparison.
+fn values_equal(a: u64, b: u64) -> bool {
+    if a == b {
+        return true;
+    }
+    let tag_a = a & TAG_TYPE_MASK;
+    let tag_b = b & TAG_TYPE_MASK;
+    if tag_a == TAG_STRING && tag_b == TAG_STRING {
+        let ptr_a = (a & PTR_MASK) as *const RcString;
+        let ptr_b = (b & PTR_MASK) as *const RcString;
+        if !ptr_a.is_null() && !ptr_b.is_null() {
+            let s_a = unsafe { &*ptr_a };
+            let s_b = unsafe { &*ptr_b };
+            return s_a.data == s_b.data;
+        }
+    }
+    false
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Map support
+// ═══════════════════════════════════════════════════════════════════════════
+
+struct RcMap {
+    rc: usize,
+    data: RefCell<Vec<(u64, u64)>>, // ordered key-value pairs (preserves insertion order)
+}
+
+/// Create a new Map
+extern "C" fn rt_map_new() -> u64 {
+    ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
+    let m = Box::new(RcMap {
+        rc: 1,
+        data: RefCell::new(Vec::new()),
+    });
+    let ptr = Box::into_raw(m) as u64;
+    TAG_MAP | (ptr & PTR_MASK)
+}
+
+/// Map.set(key, value) → returns the Map
+extern "C" fn rt_map_set(map_val: u64, key: u64, value: u64) -> u64 {
+    if (map_val & TAG_TYPE_MASK) != TAG_MAP {
+        return map_val;
+    }
+    let ptr = (map_val & PTR_MASK) as *const RcMap;
+    if ptr.is_null() {
+        return map_val;
+    }
+    let m = unsafe { &*ptr };
+    let mut data = m.data.borrow_mut();
+    // Update existing key or insert new
+    for entry in data.iter_mut() {
+        if values_equal(entry.0, key) {
+            entry.1 = value;
+            return map_val;
+        }
+    }
+    data.push((key, value));
+    map_val
+}
+
+/// Map.get(key) → value or undefined
+extern "C" fn rt_map_get(map_val: u64, key: u64) -> u64 {
+    if (map_val & TAG_TYPE_MASK) != TAG_MAP {
+        return TAG_UNDEFINED;
+    }
+    let ptr = (map_val & PTR_MASK) as *const RcMap;
+    if ptr.is_null() {
+        return TAG_UNDEFINED;
+    }
+    let m = unsafe { &*ptr };
+    let data = m.data.borrow();
+    for entry in data.iter() {
+        if values_equal(entry.0, key) {
+            return entry.1;
+        }
+    }
+    TAG_UNDEFINED
+}
+
+/// Map/Set .has(key) → boolean (handles both Map and Set values)
+extern "C" fn rt_map_has(map_val: u64, key: u64) -> u64 {
+    if (map_val & TAG_TYPE_MASK) == TAG_MAP {
+        let ptr = (map_val & PTR_MASK) as *const RcMap;
+        if !ptr.is_null() {
+            let m = unsafe { &*ptr };
+            let data = m.data.borrow();
+            for entry in data.iter() {
+                if values_equal(entry.0, key) {
+                    return TAG_TRUE;
+                }
+            }
+        }
+        return TAG_FALSE;
+    }
+    if (map_val & TAG_TYPE_MASK) == TAG_SET {
+        return rt_set_has(map_val, key);
+    }
+    TAG_FALSE
+}
+
+/// Map/Set .delete(key) → boolean (handles both Map and Set values)
+extern "C" fn rt_map_delete(map_val: u64, key: u64) -> u64 {
+    if (map_val & TAG_TYPE_MASK) == TAG_MAP {
+        let ptr = (map_val & PTR_MASK) as *const RcMap;
+        if !ptr.is_null() {
+            let m = unsafe { &*ptr };
+            let mut data = m.data.borrow_mut();
+            let len_before = data.len();
+            data.retain(|entry| !values_equal(entry.0, key));
+            return if data.len() < len_before {
+                TAG_TRUE
+            } else {
+                TAG_FALSE
+            };
+        }
+        return TAG_FALSE;
+    }
+    if (map_val & TAG_TYPE_MASK) == TAG_SET {
+        return rt_set_delete(map_val, key);
+    }
+    TAG_FALSE
+}
+
+/// Map/Set .size → number (handles both)
+extern "C" fn rt_map_size(map_val: u64) -> u64 {
+    if (map_val & TAG_TYPE_MASK) == TAG_MAP {
+        let ptr = (map_val & PTR_MASK) as *const RcMap;
+        if !ptr.is_null() {
+            let m = unsafe { &*ptr };
+            let data = m.data.borrow();
+            return (data.len() as f64).to_bits();
+        }
+        return 0f64.to_bits();
+    }
+    if (map_val & TAG_TYPE_MASK) == TAG_SET {
+        return rt_set_size(map_val);
+    }
+    0f64.to_bits()
+}
+
+/// Map/Set .clear() (handles both)
+extern "C" fn rt_map_clear(map_val: u64) -> u64 {
+    if (map_val & TAG_TYPE_MASK) == TAG_MAP {
+        let ptr = (map_val & PTR_MASK) as *const RcMap;
+        if !ptr.is_null() {
+            let m = unsafe { &*ptr };
+            m.data.borrow_mut().clear();
+        }
+    } else if (map_val & TAG_TYPE_MASK) == TAG_SET {
+        rt_set_clear(map_val);
+    }
+    TAG_UNDEFINED
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Set support
+// ═══════════════════════════════════════════════════════════════════════════
+
+struct RcSet {
+    rc: usize,
+    data: RefCell<Vec<u64>>, // ordered unique values
+}
+
+/// Create a new Set
+extern "C" fn rt_set_new() -> u64 {
+    ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
+    let s = Box::new(RcSet {
+        rc: 1,
+        data: RefCell::new(Vec::new()),
+    });
+    let ptr = Box::into_raw(s) as u64;
+    TAG_SET | (ptr & PTR_MASK)
+}
+
+/// Set.add(value) → returns the Set
+extern "C" fn rt_set_add(set_val: u64, value: u64) -> u64 {
+    if (set_val & TAG_TYPE_MASK) != TAG_SET {
+        return set_val;
+    }
+    let ptr = (set_val & PTR_MASK) as *const RcSet;
+    if ptr.is_null() {
+        return set_val;
+    }
+    let s = unsafe { &*ptr };
+    let mut data = s.data.borrow_mut();
+    // Only add if not already present
+    if !data.iter().any(|v| values_equal(*v, value)) {
+        data.push(value);
+    }
+    set_val
+}
+
+/// Set.has(value) → boolean
+extern "C" fn rt_set_has(set_val: u64, value: u64) -> u64 {
+    if (set_val & TAG_TYPE_MASK) != TAG_SET {
+        return TAG_FALSE;
+    }
+    let ptr = (set_val & PTR_MASK) as *const RcSet;
+    if ptr.is_null() {
+        return TAG_FALSE;
+    }
+    let s = unsafe { &*ptr };
+    let data = s.data.borrow();
+    if data.iter().any(|v| values_equal(*v, value)) {
+        TAG_TRUE
+    } else {
+        TAG_FALSE
+    }
+}
+
+/// Set.delete(value) → boolean
+extern "C" fn rt_set_delete(set_val: u64, value: u64) -> u64 {
+    if (set_val & TAG_TYPE_MASK) != TAG_SET {
+        return TAG_FALSE;
+    }
+    let ptr = (set_val & PTR_MASK) as *const RcSet;
+    if ptr.is_null() {
+        return TAG_FALSE;
+    }
+    let s = unsafe { &*ptr };
+    let mut data = s.data.borrow_mut();
+    let len_before = data.len();
+    data.retain(|v| !values_equal(*v, value));
+    if data.len() < len_before {
+        TAG_TRUE
+    } else {
+        TAG_FALSE
+    }
+}
+
+/// Set.size → number
+extern "C" fn rt_set_size(set_val: u64) -> u64 {
+    if (set_val & TAG_TYPE_MASK) != TAG_SET {
+        return 0f64.to_bits();
+    }
+    let ptr = (set_val & PTR_MASK) as *const RcSet;
+    if ptr.is_null() {
+        return 0f64.to_bits();
+    }
+    let s = unsafe { &*ptr };
+    let data = s.data.borrow();
+    (data.len() as f64).to_bits()
+}
+
+/// Set.clear()
+extern "C" fn rt_set_clear(set_val: u64) -> u64 {
+    if (set_val & TAG_TYPE_MASK) == TAG_SET {
+        let ptr = (set_val & PTR_MASK) as *const RcSet;
+        if !ptr.is_null() {
+            let s = unsafe { &*ptr };
+            s.data.borrow_mut().clear();
+        }
+    }
+    TAG_UNDEFINED
+}
+
 fn box_value(v: &Value) -> u64 {
     match v {
         Value::Number(n) => n.to_bits(),
@@ -1843,10 +2898,10 @@ fn unbox_value(v: u64) -> Value {
     }
     // Check if it's a tagged pointer (string)
     if (v & TAG_TYPE_MASK) == TAG_STRING {
-        let ptr = (v & PTR_MASK) as *const String;
+        let ptr = (v & PTR_MASK) as *const RcString;
         if !ptr.is_null() {
             let s = unsafe { &*ptr };
-            return Value::Str(Rc::new(s.clone()));
+            return Value::Str(Rc::new(s.data.clone()));
         }
         return Value::Null;
     }
@@ -1934,10 +2989,43 @@ pub struct NativeCompiler {
     rt_promise_catch: FuncId,
     rt_promise_finally: FuncId,
     rt_promise_all: FuncId,
+    rt_promise_new: FuncId,
+    rt_promise_race: FuncId,
+    rt_promise_all_settled: FuncId,
     rt_drain_microtasks: FuncId,
     rt_await: FuncId,
+    rt_set_timeout: FuncId,
+    rt_set_interval: FuncId,
+    rt_clear_timeout: FuncId,
+    rt_clear_interval: FuncId,
+    rt_run_event_loop: FuncId,
+    rt_regex_new: FuncId,
+    rt_regex_test: FuncId,
+    rt_regex_exec: FuncId,
+    rt_map_new: FuncId,
+    rt_map_set: FuncId,
+    rt_map_get: FuncId,
+    rt_map_has: FuncId,
+    rt_map_delete: FuncId,
+    rt_map_size: FuncId,
+    rt_map_clear: FuncId,
+    rt_set_new: FuncId,
+    rt_set_add: FuncId,
+    rt_set_has: FuncId,
+    rt_set_delete: FuncId,
+    rt_set_size: FuncId,
+    rt_set_clear: FuncId,
+    rt_date_new: FuncId,
+    rt_date_get_time: FuncId,
+    rt_date_get_full_year: FuncId,
+    rt_date_get_month: FuncId,
+    rt_date_get_date: FuncId,
+    rt_date_get_hours: FuncId,
+    rt_date_get_minutes: FuncId,
+    rt_date_get_seconds: FuncId,
+    rt_date_to_iso_string: FuncId,
     /// String constants interned for the module lifetime
-    string_pool: Vec<Box<String>>,
+    string_pool: Vec<Box<RcString>>,
 }
 
 /// Result of native compilation
@@ -1945,7 +3033,7 @@ pub struct CompiledModule {
     _module: JITModule,
     entry_ptr: *const u8,
     /// Keep interned strings alive for the lifetime of the compiled code
-    _string_pool: Vec<Box<String>>,
+    _string_pool: Vec<Box<RcString>>,
 }
 
 impl CompiledModule {
@@ -2006,8 +3094,44 @@ impl NativeCompiler {
         builder.symbol("rt_promise_catch", rt_promise_catch as *const u8);
         builder.symbol("rt_promise_finally", rt_promise_finally as *const u8);
         builder.symbol("rt_promise_all", rt_promise_all as *const u8);
+        builder.symbol("rt_promise_new", rt_promise_new as *const u8);
+        builder.symbol("rt_promise_race", rt_promise_race as *const u8);
+        builder.symbol(
+            "rt_promise_all_settled",
+            rt_promise_all_settled as *const u8,
+        );
         builder.symbol("rt_drain_microtasks", rt_drain_microtasks as *const u8);
         builder.symbol("rt_await", rt_await as *const u8);
+        builder.symbol("rt_set_timeout", rt_set_timeout as *const u8);
+        builder.symbol("rt_set_interval", rt_set_interval as *const u8);
+        builder.symbol("rt_clear_timeout", rt_clear_timeout as *const u8);
+        builder.symbol("rt_clear_interval", rt_clear_interval as *const u8);
+        builder.symbol("rt_run_event_loop", rt_run_event_loop as *const u8);
+        builder.symbol("rt_regex_new", rt_regex_new as *const u8);
+        builder.symbol("rt_regex_test", rt_regex_test as *const u8);
+        builder.symbol("rt_regex_exec", rt_regex_exec as *const u8);
+        builder.symbol("rt_map_new", rt_map_new as *const u8);
+        builder.symbol("rt_map_set", rt_map_set as *const u8);
+        builder.symbol("rt_map_get", rt_map_get as *const u8);
+        builder.symbol("rt_map_has", rt_map_has as *const u8);
+        builder.symbol("rt_map_delete", rt_map_delete as *const u8);
+        builder.symbol("rt_map_size", rt_map_size as *const u8);
+        builder.symbol("rt_map_clear", rt_map_clear as *const u8);
+        builder.symbol("rt_set_new", rt_set_new as *const u8);
+        builder.symbol("rt_set_add", rt_set_add as *const u8);
+        builder.symbol("rt_set_has", rt_set_has as *const u8);
+        builder.symbol("rt_set_delete", rt_set_delete as *const u8);
+        builder.symbol("rt_set_size", rt_set_size as *const u8);
+        builder.symbol("rt_set_clear", rt_set_clear as *const u8);
+        builder.symbol("rt_date_new", rt_date_new as *const u8);
+        builder.symbol("rt_date_get_time", rt_date_get_time as *const u8);
+        builder.symbol("rt_date_get_full_year", rt_date_get_full_year as *const u8);
+        builder.symbol("rt_date_get_month", rt_date_get_month as *const u8);
+        builder.symbol("rt_date_get_date", rt_date_get_date as *const u8);
+        builder.symbol("rt_date_get_hours", rt_date_get_hours as *const u8);
+        builder.symbol("rt_date_get_minutes", rt_date_get_minutes as *const u8);
+        builder.symbol("rt_date_get_seconds", rt_date_get_seconds as *const u8);
+        builder.symbol("rt_date_to_iso_string", rt_date_to_iso_string as *const u8);
 
         let mut module = JITModule::new(builder);
 
@@ -2174,6 +3298,10 @@ impl NativeCompiler {
         let rt_promise_reject =
             module.declare_function("rt_promise_reject", Linkage::Import, &sig)?;
         let rt_promise_all = module.declare_function("rt_promise_all", Linkage::Import, &sig)?;
+        let rt_promise_new = module.declare_function("rt_promise_new", Linkage::Import, &sig)?;
+        let rt_promise_race = module.declare_function("rt_promise_race", Linkage::Import, &sig)?;
+        let rt_promise_all_settled =
+            module.declare_function("rt_promise_all_settled", Linkage::Import, &sig)?;
         let rt_await = module.declare_function("rt_await", Linkage::Import, &sig)?;
 
         // Declare: Promise 2-param functions (i64, i64) -> i64
@@ -2192,6 +3320,97 @@ impl NativeCompiler {
         sig.returns.push(AbiParam::new(types::I64));
         let rt_drain_microtasks =
             module.declare_function("rt_drain_microtasks", Linkage::Import, &sig)?;
+        let rt_run_event_loop =
+            module.declare_function("rt_run_event_loop", Linkage::Import, &sig)?;
+
+        // Declare: rt_set_timeout(callback: i64, delay: i64) -> i64
+        // same sig as rt_promise_then: (i64, i64) -> i64
+        let mut sig = module.make_signature();
+        sig.params.push(AbiParam::new(types::I64));
+        sig.params.push(AbiParam::new(types::I64));
+        sig.returns.push(AbiParam::new(types::I64));
+        let rt_set_timeout = module.declare_function("rt_set_timeout", Linkage::Import, &sig)?;
+        let rt_set_interval = module.declare_function("rt_set_interval", Linkage::Import, &sig)?;
+
+        // Declare: rt_clear_timeout(id: i64) -> i64
+        let mut sig = module.make_signature();
+        sig.params.push(AbiParam::new(types::I64));
+        sig.returns.push(AbiParam::new(types::I64));
+        let rt_clear_timeout =
+            module.declare_function("rt_clear_timeout", Linkage::Import, &sig)?;
+        let rt_clear_interval =
+            module.declare_function("rt_clear_interval", Linkage::Import, &sig)?;
+
+        // Declare: rt_regex_new(pattern: i64, flags: i64) -> i64
+        let mut sig = module.make_signature();
+        sig.params.push(AbiParam::new(types::I64));
+        sig.params.push(AbiParam::new(types::I64));
+        sig.returns.push(AbiParam::new(types::I64));
+        let rt_regex_new = module.declare_function("rt_regex_new", Linkage::Import, &sig)?;
+        let rt_regex_test = module.declare_function("rt_regex_test", Linkage::Import, &sig)?;
+        let rt_regex_exec = module.declare_function("rt_regex_exec", Linkage::Import, &sig)?;
+
+        // Declare: rt_map_new() -> i64 (no params)
+        let mut sig = module.make_signature();
+        sig.returns.push(AbiParam::new(types::I64));
+        let rt_map_new = module.declare_function("rt_map_new", Linkage::Import, &sig)?;
+        let rt_set_new = module.declare_function("rt_set_new", Linkage::Import, &sig)?;
+
+        // Declare: rt_map_set(map: i64, key: i64, value: i64) -> i64
+        let mut sig = module.make_signature();
+        sig.params.push(AbiParam::new(types::I64));
+        sig.params.push(AbiParam::new(types::I64));
+        sig.params.push(AbiParam::new(types::I64));
+        sig.returns.push(AbiParam::new(types::I64));
+        let rt_map_set = module.declare_function("rt_map_set", Linkage::Import, &sig)?;
+
+        // Declare: (obj: i64, key: i64) -> i64 (Map.get/has/delete, Set.add/has/delete)
+        let mut sig = module.make_signature();
+        sig.params.push(AbiParam::new(types::I64));
+        sig.params.push(AbiParam::new(types::I64));
+        sig.returns.push(AbiParam::new(types::I64));
+        let rt_map_get = module.declare_function("rt_map_get", Linkage::Import, &sig)?;
+        let rt_map_has = module.declare_function("rt_map_has", Linkage::Import, &sig)?;
+        let rt_map_delete = module.declare_function("rt_map_delete", Linkage::Import, &sig)?;
+        let rt_set_add = module.declare_function("rt_set_add", Linkage::Import, &sig)?;
+        let rt_set_has = module.declare_function("rt_set_has", Linkage::Import, &sig)?;
+        let rt_set_delete = module.declare_function("rt_set_delete", Linkage::Import, &sig)?;
+
+        // Declare: (obj: i64) -> i64 (Map.size/clear, Set.size/clear)
+        let mut sig = module.make_signature();
+        sig.params.push(AbiParam::new(types::I64));
+        sig.returns.push(AbiParam::new(types::I64));
+        let rt_map_size = module.declare_function("rt_map_size", Linkage::Import, &sig)?;
+        let rt_map_clear = module.declare_function("rt_map_clear", Linkage::Import, &sig)?;
+        let rt_set_size = module.declare_function("rt_set_size", Linkage::Import, &sig)?;
+        let rt_set_clear = module.declare_function("rt_set_clear", Linkage::Import, &sig)?;
+        // Declare: rt_date_new(arg_count: i64, ms_val: i64) -> i64
+        let mut sig = module.make_signature();
+        sig.params.push(AbiParam::new(types::I64));
+        sig.params.push(AbiParam::new(types::I64));
+        sig.returns.push(AbiParam::new(types::I64));
+        let rt_date_new = module.declare_function("rt_date_new", Linkage::Import, &sig)?;
+
+        // Declare: (date: i64) -> i64 (Date getters + toISOString)
+        let mut sig = module.make_signature();
+        sig.params.push(AbiParam::new(types::I64));
+        sig.returns.push(AbiParam::new(types::I64));
+        let rt_date_get_time =
+            module.declare_function("rt_date_get_time", Linkage::Import, &sig)?;
+        let rt_date_get_full_year =
+            module.declare_function("rt_date_get_full_year", Linkage::Import, &sig)?;
+        let rt_date_get_month =
+            module.declare_function("rt_date_get_month", Linkage::Import, &sig)?;
+        let rt_date_get_date =
+            module.declare_function("rt_date_get_date", Linkage::Import, &sig)?;
+        let rt_date_get_hours =
+            module.declare_function("rt_date_get_hours", Linkage::Import, &sig)?;
+        let rt_date_get_minutes =
+            module.declare_function("rt_date_get_minutes", Linkage::Import, &sig)?;
+        let rt_date_get_seconds =
+            module.declare_function("rt_date_get_seconds", Linkage::Import, &sig)?;
+        let rt_date_to_iso_string =
+            module.declare_function("rt_date_to_iso_string", Linkage::Import, &sig)?;
 
         Ok(Self {
             module,
@@ -2229,15 +3448,51 @@ impl NativeCompiler {
             rt_promise_catch,
             rt_promise_finally,
             rt_promise_all,
+            rt_promise_new,
+            rt_promise_race,
+            rt_promise_all_settled,
             rt_drain_microtasks,
             rt_await,
+            rt_set_timeout,
+            rt_set_interval,
+            rt_clear_timeout,
+            rt_clear_interval,
+            rt_run_event_loop,
+            rt_regex_new,
+            rt_regex_test,
+            rt_regex_exec,
+            rt_map_new,
+            rt_map_set,
+            rt_map_get,
+            rt_map_has,
+            rt_map_delete,
+            rt_map_size,
+            rt_map_clear,
+            rt_set_new,
+            rt_set_add,
+            rt_set_has,
+            rt_set_delete,
+            rt_set_size,
+            rt_set_clear,
+            rt_date_new,
+            rt_date_get_time,
+            rt_date_get_full_year,
+            rt_date_get_month,
+            rt_date_get_date,
+            rt_date_get_hours,
+            rt_date_get_minutes,
+            rt_date_get_seconds,
+            rt_date_to_iso_string,
             string_pool: Vec::new(),
         })
     }
 
     fn intern_string(&mut self, s: &str) -> u64 {
-        let boxed = Box::new(s.to_string());
-        let ptr = boxed.as_ref() as *const String as u64;
+        let boxed = Box::new(RcString {
+            rc: 1,
+            data: s.to_string(),
+        });
+        let ptr = boxed.as_ref() as *const RcString as u64;
         self.string_pool.push(boxed);
         TAG_STRING | (ptr & PTR_MASK)
     }
@@ -2266,18 +3521,6 @@ impl NativeCompiler {
 
         // Compile each function
         for (i, func) in ir.functions.iter().enumerate() {
-            eprintln!(
-                "[compile] fn[{}] name={:?} blocks={} stub={}",
-                i,
-                func.name,
-                func.blocks.len(),
-                func.blocks.len() == 1 && func.blocks[0].label == "stub"
-            );
-            for (bi, block) in func.blocks.iter().enumerate() {
-                for (ii, inst) in block.instructions.iter().enumerate() {
-                    eprintln!("  block[{}] inst[{}] {:?}", bi, ii, inst);
-                }
-            }
             if func.blocks.len() == 1 && func.blocks[0].label == "stub" {
                 self.compile_stub(func_ids[i], i == entry_idx, func)?;
                 continue;
@@ -2484,12 +3727,111 @@ impl NativeCompiler {
         let rt_promise_all_ref = self
             .module
             .declare_func_in_func(self.rt_promise_all, builder.func);
+        let rt_promise_new_ref = self
+            .module
+            .declare_func_in_func(self.rt_promise_new, builder.func);
+        let rt_promise_race_ref = self
+            .module
+            .declare_func_in_func(self.rt_promise_race, builder.func);
+        let rt_promise_all_settled_ref = self
+            .module
+            .declare_func_in_func(self.rt_promise_all_settled, builder.func);
         let rt_drain_microtasks_ref = self
             .module
             .declare_func_in_func(self.rt_drain_microtasks, builder.func);
         let rt_await_ref = self
             .module
             .declare_func_in_func(self.rt_await, builder.func);
+        let rt_set_timeout_ref = self
+            .module
+            .declare_func_in_func(self.rt_set_timeout, builder.func);
+        let rt_set_interval_ref = self
+            .module
+            .declare_func_in_func(self.rt_set_interval, builder.func);
+        let rt_clear_timeout_ref = self
+            .module
+            .declare_func_in_func(self.rt_clear_timeout, builder.func);
+        let rt_clear_interval_ref = self
+            .module
+            .declare_func_in_func(self.rt_clear_interval, builder.func);
+        let rt_run_event_loop_ref = self
+            .module
+            .declare_func_in_func(self.rt_run_event_loop, builder.func);
+        let rt_regex_new_ref = self
+            .module
+            .declare_func_in_func(self.rt_regex_new, builder.func);
+        let rt_regex_test_ref = self
+            .module
+            .declare_func_in_func(self.rt_regex_test, builder.func);
+        let rt_regex_exec_ref = self
+            .module
+            .declare_func_in_func(self.rt_regex_exec, builder.func);
+        let rt_map_new_ref = self
+            .module
+            .declare_func_in_func(self.rt_map_new, builder.func);
+        let rt_map_set_ref = self
+            .module
+            .declare_func_in_func(self.rt_map_set, builder.func);
+        let rt_map_get_ref = self
+            .module
+            .declare_func_in_func(self.rt_map_get, builder.func);
+        let rt_map_has_ref = self
+            .module
+            .declare_func_in_func(self.rt_map_has, builder.func);
+        let rt_map_delete_ref = self
+            .module
+            .declare_func_in_func(self.rt_map_delete, builder.func);
+        let rt_map_size_ref = self
+            .module
+            .declare_func_in_func(self.rt_map_size, builder.func);
+        let rt_map_clear_ref = self
+            .module
+            .declare_func_in_func(self.rt_map_clear, builder.func);
+        let rt_set_new_ref = self
+            .module
+            .declare_func_in_func(self.rt_set_new, builder.func);
+        let rt_set_add_ref = self
+            .module
+            .declare_func_in_func(self.rt_set_add, builder.func);
+        let rt_set_has_ref = self
+            .module
+            .declare_func_in_func(self.rt_set_has, builder.func);
+        let rt_set_delete_ref = self
+            .module
+            .declare_func_in_func(self.rt_set_delete, builder.func);
+        let rt_set_size_ref = self
+            .module
+            .declare_func_in_func(self.rt_set_size, builder.func);
+        let rt_set_clear_ref = self
+            .module
+            .declare_func_in_func(self.rt_set_clear, builder.func);
+        let rt_date_new_ref = self
+            .module
+            .declare_func_in_func(self.rt_date_new, builder.func);
+        let rt_date_get_time_ref = self
+            .module
+            .declare_func_in_func(self.rt_date_get_time, builder.func);
+        let rt_date_get_full_year_ref = self
+            .module
+            .declare_func_in_func(self.rt_date_get_full_year, builder.func);
+        let rt_date_get_month_ref = self
+            .module
+            .declare_func_in_func(self.rt_date_get_month, builder.func);
+        let rt_date_get_date_ref = self
+            .module
+            .declare_func_in_func(self.rt_date_get_date, builder.func);
+        let rt_date_get_hours_ref = self
+            .module
+            .declare_func_in_func(self.rt_date_get_hours, builder.func);
+        let rt_date_get_minutes_ref = self
+            .module
+            .declare_func_in_func(self.rt_date_get_minutes, builder.func);
+        let rt_date_get_seconds_ref = self
+            .module
+            .declare_func_in_func(self.rt_date_get_seconds, builder.func);
+        let rt_date_to_iso_string_ref = self
+            .module
+            .declare_func_in_func(self.rt_date_to_iso_string, builder.func);
 
         // Import user-defined function references
         let mut user_func_refs = Vec::new();
@@ -2563,8 +3905,41 @@ impl NativeCompiler {
                         rt_promise_catch_ref,
                         rt_promise_finally_ref,
                         rt_promise_all_ref,
+                        rt_promise_new_ref,
+                        rt_promise_race_ref,
+                        rt_promise_all_settled_ref,
                         rt_drain_microtasks_ref,
                         rt_await_ref,
+                        rt_set_timeout_ref,
+                        rt_set_interval_ref,
+                        rt_clear_timeout_ref,
+                        rt_clear_interval_ref,
+                        rt_run_event_loop_ref,
+                        rt_regex_new_ref,
+                        rt_regex_test_ref,
+                        rt_regex_exec_ref,
+                        rt_map_new_ref,
+                        rt_map_set_ref,
+                        rt_map_get_ref,
+                        rt_map_has_ref,
+                        rt_map_delete_ref,
+                        rt_map_size_ref,
+                        rt_map_clear_ref,
+                        rt_set_new_ref,
+                        rt_set_add_ref,
+                        rt_set_has_ref,
+                        rt_set_delete_ref,
+                        rt_set_size_ref,
+                        rt_set_clear_ref,
+                        rt_date_new_ref,
+                        rt_date_get_time_ref,
+                        rt_date_get_full_year_ref,
+                        rt_date_get_month_ref,
+                        rt_date_get_date_ref,
+                        rt_date_get_hours_ref,
+                        rt_date_get_minutes_ref,
+                        rt_date_get_seconds_ref,
+                        rt_date_to_iso_string_ref,
                         &user_func_refs,
                         ir,
                         &mut try_handlers,
@@ -2616,8 +3991,41 @@ impl NativeCompiler {
                     rt_promise_catch_ref,
                     rt_promise_finally_ref,
                     rt_promise_all_ref,
+                    rt_promise_new_ref,
+                    rt_promise_race_ref,
+                    rt_promise_all_settled_ref,
                     rt_drain_microtasks_ref,
                     rt_await_ref,
+                    rt_set_timeout_ref,
+                    rt_set_interval_ref,
+                    rt_clear_timeout_ref,
+                    rt_clear_interval_ref,
+                    rt_run_event_loop_ref,
+                    rt_regex_new_ref,
+                    rt_regex_test_ref,
+                    rt_regex_exec_ref,
+                    rt_map_new_ref,
+                    rt_map_set_ref,
+                    rt_map_get_ref,
+                    rt_map_has_ref,
+                    rt_map_delete_ref,
+                    rt_map_size_ref,
+                    rt_map_clear_ref,
+                    rt_set_new_ref,
+                    rt_set_add_ref,
+                    rt_set_has_ref,
+                    rt_set_delete_ref,
+                    rt_set_size_ref,
+                    rt_set_clear_ref,
+                    rt_date_new_ref,
+                    rt_date_get_time_ref,
+                    rt_date_get_full_year_ref,
+                    rt_date_get_month_ref,
+                    rt_date_get_date_ref,
+                    rt_date_get_hours_ref,
+                    rt_date_get_minutes_ref,
+                    rt_date_get_seconds_ref,
+                    rt_date_to_iso_string_ref,
                     &user_func_refs,
                     ir,
                     &mut try_handlers,
@@ -2692,8 +4100,41 @@ impl NativeCompiler {
         rt_promise_catch_ref: cranelift_codegen::ir::FuncRef,
         rt_promise_finally_ref: cranelift_codegen::ir::FuncRef,
         rt_promise_all_ref: cranelift_codegen::ir::FuncRef,
+        rt_promise_new_ref: cranelift_codegen::ir::FuncRef,
+        rt_promise_race_ref: cranelift_codegen::ir::FuncRef,
+        rt_promise_all_settled_ref: cranelift_codegen::ir::FuncRef,
         rt_drain_microtasks_ref: cranelift_codegen::ir::FuncRef,
         rt_await_ref: cranelift_codegen::ir::FuncRef,
+        rt_set_timeout_ref: cranelift_codegen::ir::FuncRef,
+        rt_set_interval_ref: cranelift_codegen::ir::FuncRef,
+        rt_clear_timeout_ref: cranelift_codegen::ir::FuncRef,
+        rt_clear_interval_ref: cranelift_codegen::ir::FuncRef,
+        rt_run_event_loop_ref: cranelift_codegen::ir::FuncRef,
+        rt_regex_new_ref: cranelift_codegen::ir::FuncRef,
+        rt_regex_test_ref: cranelift_codegen::ir::FuncRef,
+        rt_regex_exec_ref: cranelift_codegen::ir::FuncRef,
+        rt_map_new_ref: cranelift_codegen::ir::FuncRef,
+        rt_map_set_ref: cranelift_codegen::ir::FuncRef,
+        rt_map_get_ref: cranelift_codegen::ir::FuncRef,
+        rt_map_has_ref: cranelift_codegen::ir::FuncRef,
+        rt_map_delete_ref: cranelift_codegen::ir::FuncRef,
+        rt_map_size_ref: cranelift_codegen::ir::FuncRef,
+        rt_map_clear_ref: cranelift_codegen::ir::FuncRef,
+        rt_set_new_ref: cranelift_codegen::ir::FuncRef,
+        rt_set_add_ref: cranelift_codegen::ir::FuncRef,
+        rt_set_has_ref: cranelift_codegen::ir::FuncRef,
+        rt_set_delete_ref: cranelift_codegen::ir::FuncRef,
+        rt_set_size_ref: cranelift_codegen::ir::FuncRef,
+        rt_set_clear_ref: cranelift_codegen::ir::FuncRef,
+        rt_date_new_ref: cranelift_codegen::ir::FuncRef,
+        rt_date_get_time_ref: cranelift_codegen::ir::FuncRef,
+        rt_date_get_full_year_ref: cranelift_codegen::ir::FuncRef,
+        rt_date_get_month_ref: cranelift_codegen::ir::FuncRef,
+        rt_date_get_date_ref: cranelift_codegen::ir::FuncRef,
+        rt_date_get_hours_ref: cranelift_codegen::ir::FuncRef,
+        rt_date_get_minutes_ref: cranelift_codegen::ir::FuncRef,
+        rt_date_get_seconds_ref: cranelift_codegen::ir::FuncRef,
+        rt_date_to_iso_string_ref: cranelift_codegen::ir::FuncRef,
         user_func_refs: &[cranelift_codegen::ir::FuncRef],
         ir: &IRModule,
         try_handlers: &mut Vec<(u32, Reg)>,
@@ -3001,27 +4442,6 @@ impl NativeCompiler {
                 let idx = *func_idx as usize;
                 if idx < ir.functions.len() {
                     let fn_name = &ir.functions[idx].name;
-                    eprintln!(
-                        "[CallDirect] idx={} fn_name={:?} nfuncs={}",
-                        idx,
-                        fn_name,
-                        ir.functions.len()
-                    );
-                } else {
-                    eprintln!(
-                        "[CallDirect] idx={} OUT OF BOUNDS (nfuncs={})",
-                        idx,
-                        ir.functions.len()
-                    );
-                }
-                if idx < ir.functions.len() {
-                    let fn_name = &ir.functions[idx].name;
-                    eprintln!(
-                        "[CallDirect] idx={} fn_name={:?} nfuncs={}",
-                        idx,
-                        fn_name,
-                        ir.functions.len()
-                    );
                     if fn_name == "console.log"
                         || fn_name == "console.error"
                         || fn_name == "console.warn"
@@ -3213,6 +4633,21 @@ impl NativeCompiler {
                         let call = builder.ins().call(rt_promise_all_ref, &[val]);
                         let result = builder.inst_results(call)[0];
                         builder.def_var(vars[r(dst)], result);
+                    } else if fn_name == "Promise.new" && args.len() == 1 {
+                        let executor = builder.use_var(vars[r(&args[0])]);
+                        let call = builder.ins().call(rt_promise_new_ref, &[executor]);
+                        let result = builder.inst_results(call)[0];
+                        builder.def_var(vars[r(dst)], result);
+                    } else if fn_name == "Promise.race" && args.len() == 1 {
+                        let val = builder.use_var(vars[r(&args[0])]);
+                        let call = builder.ins().call(rt_promise_race_ref, &[val]);
+                        let result = builder.inst_results(call)[0];
+                        builder.def_var(vars[r(dst)], result);
+                    } else if fn_name == "Promise.allSettled" && args.len() == 1 {
+                        let val = builder.use_var(vars[r(&args[0])]);
+                        let call = builder.ins().call(rt_promise_all_settled_ref, &[val]);
+                        let result = builder.inst_results(call)[0];
+                        builder.def_var(vars[r(dst)], result);
 
                     // ─── Promise instance methods (.then, .catch, .finally) ──
                     } else if fn_name == "Promise.then" && args.len() == 2 {
@@ -3239,6 +4674,163 @@ impl NativeCompiler {
                     } else if fn_name == "__await" && args.len() == 1 {
                         let val = builder.use_var(vars[r(&args[0])]);
                         let call = builder.ins().call(rt_await_ref, &[val]);
+                        let result = builder.inst_results(call)[0];
+                        builder.def_var(vars[r(dst)], result);
+
+                    // ─── Event loop timers ───────────────────────────────
+                    } else if fn_name == "setTimeout" && args.len() == 2 {
+                        let cb = builder.use_var(vars[r(&args[0])]);
+                        let delay = builder.use_var(vars[r(&args[1])]);
+                        let call = builder.ins().call(rt_set_timeout_ref, &[cb, delay]);
+                        let result = builder.inst_results(call)[0];
+                        builder.def_var(vars[r(dst)], result);
+                    } else if fn_name == "setInterval" && args.len() == 2 {
+                        let cb = builder.use_var(vars[r(&args[0])]);
+                        let delay = builder.use_var(vars[r(&args[1])]);
+                        let call = builder.ins().call(rt_set_interval_ref, &[cb, delay]);
+                        let result = builder.inst_results(call)[0];
+                        builder.def_var(vars[r(dst)], result);
+                    } else if fn_name == "clearTimeout" && args.len() == 1 {
+                        let id = builder.use_var(vars[r(&args[0])]);
+                        let call = builder.ins().call(rt_clear_timeout_ref, &[id]);
+                        let result = builder.inst_results(call)[0];
+                        builder.def_var(vars[r(dst)], result);
+                    } else if fn_name == "clearInterval" && args.len() == 1 {
+                        let id = builder.use_var(vars[r(&args[0])]);
+                        let call = builder.ins().call(rt_clear_interval_ref, &[id]);
+                        let result = builder.inst_results(call)[0];
+                        builder.def_var(vars[r(dst)], result);
+
+                    // ─── RegExp ──────────────────────────────────────────
+                    } else if fn_name == "RegExp.new" && args.len() == 2 {
+                        let pattern = builder.use_var(vars[r(&args[0])]);
+                        let flags = builder.use_var(vars[r(&args[1])]);
+                        let call = builder.ins().call(rt_regex_new_ref, &[pattern, flags]);
+                        let result = builder.inst_results(call)[0];
+                        builder.def_var(vars[r(dst)], result);
+                    } else if fn_name == "RegExp.new" && args.len() == 1 {
+                        let pattern = builder.use_var(vars[r(&args[0])]);
+                        let empty = builder.ins().iconst(types::I64, TAG_UNDEFINED as i64);
+                        let call = builder.ins().call(rt_regex_new_ref, &[pattern, empty]);
+                        let result = builder.inst_results(call)[0];
+                        builder.def_var(vars[r(dst)], result);
+                    } else if fn_name == "RegExp.test" && args.len() == 2 {
+                        let regex = builder.use_var(vars[r(&args[0])]);
+                        let str_val = builder.use_var(vars[r(&args[1])]);
+                        let call = builder.ins().call(rt_regex_test_ref, &[regex, str_val]);
+                        let result = builder.inst_results(call)[0];
+                        builder.def_var(vars[r(dst)], result);
+                    } else if fn_name == "RegExp.exec" && args.len() == 2 {
+                        let regex = builder.use_var(vars[r(&args[0])]);
+                        let str_val = builder.use_var(vars[r(&args[1])]);
+                        let call = builder.ins().call(rt_regex_exec_ref, &[regex, str_val]);
+                        let result = builder.inst_results(call)[0];
+                        builder.def_var(vars[r(dst)], result);
+
+                    // ─── Map ──────────────────────────────────────────────
+                    } else if fn_name == "Map.new" && args.is_empty() {
+                        let call = builder.ins().call(rt_map_new_ref, &[]);
+                        let result = builder.inst_results(call)[0];
+                        builder.def_var(vars[r(dst)], result);
+                    } else if fn_name == "Map.set" && args.len() == 3 {
+                        let map = builder.use_var(vars[r(&args[0])]);
+                        let key = builder.use_var(vars[r(&args[1])]);
+                        let val = builder.use_var(vars[r(&args[2])]);
+                        let call = builder.ins().call(rt_map_set_ref, &[map, key, val]);
+                        let result = builder.inst_results(call)[0];
+                        builder.def_var(vars[r(dst)], result);
+                    } else if fn_name == "Map.get" && args.len() == 2 {
+                        let map = builder.use_var(vars[r(&args[0])]);
+                        let key = builder.use_var(vars[r(&args[1])]);
+                        let call = builder.ins().call(rt_map_get_ref, &[map, key]);
+                        let result = builder.inst_results(call)[0];
+                        builder.def_var(vars[r(dst)], result);
+                    } else if fn_name == "Collection.has" && args.len() == 2 {
+                        let obj = builder.use_var(vars[r(&args[0])]);
+                        let key = builder.use_var(vars[r(&args[1])]);
+                        // Try Map first, Set second (runtime handles type checking)
+                        let call = builder.ins().call(rt_map_has_ref, &[obj, key]);
+                        let result = builder.inst_results(call)[0];
+                        builder.def_var(vars[r(dst)], result);
+                    } else if fn_name == "Collection.delete" && args.len() == 2 {
+                        let obj = builder.use_var(vars[r(&args[0])]);
+                        let key = builder.use_var(vars[r(&args[1])]);
+                        let call = builder.ins().call(rt_map_delete_ref, &[obj, key]);
+                        let result = builder.inst_results(call)[0];
+                        builder.def_var(vars[r(dst)], result);
+                    } else if fn_name == "Collection.size" && args.len() == 1 {
+                        let obj = builder.use_var(vars[r(&args[0])]);
+                        let call = builder.ins().call(rt_map_size_ref, &[obj]);
+                        let result = builder.inst_results(call)[0];
+                        builder.def_var(vars[r(dst)], result);
+                    } else if fn_name == "Collection.clear" && args.len() == 1 {
+                        let obj = builder.use_var(vars[r(&args[0])]);
+                        let call = builder.ins().call(rt_map_clear_ref, &[obj]);
+                        let result = builder.inst_results(call)[0];
+                        builder.def_var(vars[r(dst)], result);
+
+                    // ─── Set ──────────────────────────────────────────────
+                    } else if fn_name == "Set.new" && args.is_empty() {
+                        let call = builder.ins().call(rt_set_new_ref, &[]);
+                        let result = builder.inst_results(call)[0];
+                        builder.def_var(vars[r(dst)], result);
+                    } else if fn_name == "Set.add" && args.len() == 2 {
+                        let set = builder.use_var(vars[r(&args[0])]);
+                        let val = builder.use_var(vars[r(&args[1])]);
+                        let call = builder.ins().call(rt_set_add_ref, &[set, val]);
+                        let result = builder.inst_results(call)[0];
+                        builder.def_var(vars[r(dst)], result);
+
+                    // ─── Date ─────────────────────────────────────────────
+                    } else if fn_name == "Date.new" {
+                        // rt_date_new(arg_count: u64, ms_val: u64) -> u64
+                        let arg_count = builder.ins().iconst(types::I64, args.len() as i64);
+                        let ms_val = if args.is_empty() {
+                            builder.ins().iconst(types::I64, 0)
+                        } else {
+                            builder.use_var(vars[r(&args[0])])
+                        };
+                        let call = builder.ins().call(rt_date_new_ref, &[arg_count, ms_val]);
+                        let result = builder.inst_results(call)[0];
+                        builder.def_var(vars[r(dst)], result);
+                    } else if fn_name == "Date.getTime" && args.len() == 1 {
+                        let date = builder.use_var(vars[r(&args[0])]);
+                        let call = builder.ins().call(rt_date_get_time_ref, &[date]);
+                        let result = builder.inst_results(call)[0];
+                        builder.def_var(vars[r(dst)], result);
+                    } else if fn_name == "Date.getFullYear" && args.len() == 1 {
+                        let date = builder.use_var(vars[r(&args[0])]);
+                        let call = builder.ins().call(rt_date_get_full_year_ref, &[date]);
+                        let result = builder.inst_results(call)[0];
+                        builder.def_var(vars[r(dst)], result);
+                    } else if fn_name == "Date.getMonth" && args.len() == 1 {
+                        let date = builder.use_var(vars[r(&args[0])]);
+                        let call = builder.ins().call(rt_date_get_month_ref, &[date]);
+                        let result = builder.inst_results(call)[0];
+                        builder.def_var(vars[r(dst)], result);
+                    } else if fn_name == "Date.getDate" && args.len() == 1 {
+                        let date = builder.use_var(vars[r(&args[0])]);
+                        let call = builder.ins().call(rt_date_get_date_ref, &[date]);
+                        let result = builder.inst_results(call)[0];
+                        builder.def_var(vars[r(dst)], result);
+                    } else if fn_name == "Date.getHours" && args.len() == 1 {
+                        let date = builder.use_var(vars[r(&args[0])]);
+                        let call = builder.ins().call(rt_date_get_hours_ref, &[date]);
+                        let result = builder.inst_results(call)[0];
+                        builder.def_var(vars[r(dst)], result);
+                    } else if fn_name == "Date.getMinutes" && args.len() == 1 {
+                        let date = builder.use_var(vars[r(&args[0])]);
+                        let call = builder.ins().call(rt_date_get_minutes_ref, &[date]);
+                        let result = builder.inst_results(call)[0];
+                        builder.def_var(vars[r(dst)], result);
+                    } else if fn_name == "Date.getSeconds" && args.len() == 1 {
+                        let date = builder.use_var(vars[r(&args[0])]);
+                        let call = builder.ins().call(rt_date_get_seconds_ref, &[date]);
+                        let result = builder.inst_results(call)[0];
+                        builder.def_var(vars[r(dst)], result);
+                    } else if fn_name == "Date.toISOString" && args.len() == 1 {
+                        let date = builder.use_var(vars[r(&args[0])]);
+                        let call = builder.ins().call(rt_date_to_iso_string_ref, &[date]);
                         let result = builder.inst_results(call)[0];
                         builder.def_var(vars[r(dst)], result);
 
