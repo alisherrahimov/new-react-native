@@ -1,0 +1,10 @@
+console.log("start");
+const nums: number[] = [1, 2, 3];
+console.log("array created");
+const doubled = nums.map((x: number): number => x * 2);
+console.log("map done");
+console.log(doubled);
+console.log("about to filter");
+const big = nums.filter((x: number): boolean => x > 2);
+console.log("filter done");
+console.log(big);

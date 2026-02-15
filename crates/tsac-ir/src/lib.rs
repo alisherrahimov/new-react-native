@@ -9,9 +9,10 @@
 pub mod opt;
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use tsac_parser::registry::{TypeId, TypeRegistry};
+use tsac_parser::resolver::ModuleGraph;
 use tsac_parser::typed_ast::*;
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -268,6 +269,12 @@ pub struct IRBuilder {
     super_classes: HashMap<String, String>,
     /// Current class being lowered (for super() resolution)
     current_class: Option<String>,
+    /// Track which class type each register holds (for method dispatch)
+    reg_class_type: HashMap<u32, String>,
+    /// Track which class type each variable name holds
+    var_class_type: HashMap<String, String>,
+    /// Whether the current function being lowered is async
+    current_is_async: bool,
 }
 
 impl IRBuilder {
@@ -286,6 +293,9 @@ impl IRBuilder {
             class_constructors: HashMap::new(),
             super_classes: HashMap::new(),
             current_class: None,
+            reg_class_type: HashMap::new(),
+            var_class_type: HashMap::new(),
+            current_is_async: false,
         }
     }
 
@@ -359,7 +369,14 @@ impl IRBuilder {
 
     pub fn lower_module(&mut self, module: &TypedModule) -> IRModule {
         // First pass: collect function names
-        let mut func_idx = 0u32;
+        // Start func_idx from max existing index (to support multi-module merging)
+        let mut func_idx = self
+            .func_indices
+            .values()
+            .copied()
+            .map(|v| v + 1)
+            .max()
+            .unwrap_or(0);
         for stmt in &module.body {
             if let TypedStatement::FnDecl(func) = stmt {
                 self.func_indices.insert(func.name.clone(), func_idx);
@@ -452,6 +469,24 @@ impl IRBuilder {
             }
         }
 
+        // Drain microtask queue at end of entry (for promise resolution)
+        {
+            let builtin_name = "__drain_microtasks".to_string();
+            let idx = if let Some(&idx) = self.builtin_indices.get(&builtin_name) {
+                idx
+            } else {
+                let idx = self.func_indices.len() as u32 + 1 + self.builtin_indices.len() as u32;
+                self.builtin_indices.insert(builtin_name, idx);
+                idx
+            };
+            let dst = self.alloc_reg();
+            self.emit(IRInst::CallDirect {
+                dst,
+                func_idx: idx,
+                args: vec![],
+            });
+        }
+
         self.emit(IRInst::Return { value: None });
 
         functions.push(IRFunction {
@@ -462,13 +497,49 @@ impl IRBuilder {
             local_count: self.next_local,
         });
 
+        // Fixup: shift builtin indices by the number of deferred closures
+        // (builtins are computed tentatively without closure offset during lowering)
+        let closure_count = self.deferred_closures.len() as u32;
+        if closure_count > 0 {
+            // Collect old→new index mapping
+            let old_indices: Vec<u32> = self.builtin_indices.values().copied().collect();
+            for idx in self.builtin_indices.values_mut() {
+                *idx += closure_count;
+            }
+            // Fixup CallDirect instructions in the entry function blocks
+            for block in &mut functions.last_mut().unwrap().blocks {
+                for inst in &mut block.instructions {
+                    if let IRInst::CallDirect { func_idx, .. } = inst {
+                        if old_indices.contains(func_idx) {
+                            *func_idx += closure_count;
+                        }
+                    }
+                }
+            }
+            // Also fixup CallDirect in deferred closure functions (they may call builtins too)
+            for closure_func in &mut self.deferred_closures {
+                for block in &mut closure_func.blocks {
+                    for inst in &mut block.instructions {
+                        if let IRInst::CallDirect { func_idx, .. } = inst {
+                            if old_indices.contains(func_idx) {
+                                *func_idx += closure_count;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         // Append deferred closures
         functions.append(&mut self.deferred_closures);
 
         // Append builtin stubs (empty functions with the right names for VM dispatch)
         // They need to be at the indices stored in builtin_indices, which were
         // calculated as: named_funcs.len() + 1 (entry) + deferred.len() + i
-        for (name, _idx) in &self.builtin_indices {
+        // IMPORTANT: Sort by index to ensure correct ordering (HashMap is unordered)
+        let mut builtins: Vec<_> = self.builtin_indices.iter().collect();
+        builtins.sort_by_key(|(_, idx)| **idx);
+        for (name, _idx) in builtins {
             functions.push(IRFunction {
                 name: name.clone(),
                 params: Vec::new(),
@@ -489,6 +560,106 @@ impl IRBuilder {
         }
     }
 
+    /// Lower a full module graph into a single merged IRModule.
+    ///
+    /// Processes dependency modules first, registering their exported functions,
+    /// then lowers the entry module with imports pre-resolved.
+    pub fn lower_module_graph(&mut self, graph: &ModuleGraph, entry_path: &Path) -> IRModule {
+        let entry_canonical = entry_path
+            .canonicalize()
+            .unwrap_or_else(|_| entry_path.to_path_buf());
+
+        // Step 1: Process dependency modules (everything except entry)
+        // Lower their exported functions and register in func_indices
+        let mut dep_functions: Vec<IRFunction> = Vec::new();
+
+        for (path, dep_module) in &graph.modules {
+            if *path == entry_canonical {
+                continue; // Skip entry module — handle it separately
+            }
+
+            // Lower exported functions from this dependency
+            let exports = graph.exports.get(path).cloned().unwrap_or_default();
+
+            for stmt in &dep_module.body {
+                // Handle `export function foo(...)` and `export default function foo(...)`
+                if let TypedStatement::Export(export) = stmt {
+                    if let Some(ref decl) = export.declaration {
+                        if let TypedStatement::FnDecl(func) = decl.as_ref() {
+                            // Register this function in func_indices
+                            let func_idx = dep_functions.len() as u32;
+                            self.func_indices.insert(func.name.clone(), func_idx);
+                            dep_functions.push(self.lower_function(func));
+                        }
+                    }
+                }
+                // Also handle top-level function declarations that are exported
+                if let TypedStatement::FnDecl(func) = stmt {
+                    let is_exported = exports.iter().any(|e| e.name == func.name);
+                    if is_exported && !self.func_indices.contains_key(&func.name) {
+                        let func_idx = dep_functions.len() as u32;
+                        self.func_indices.insert(func.name.clone(), func_idx);
+                        dep_functions.push(self.lower_function(func));
+                    }
+                }
+            }
+        }
+
+        // Step 2: Resolve import names for the entry module
+        // Map imported local names to the function names they refer to
+        if let Some(entry_module) = graph.modules.get(&entry_canonical) {
+            for stmt in &entry_module.body {
+                if let TypedStatement::Import(import) = stmt {
+                    for spec in &import.specifiers {
+                        match spec {
+                            ImportSpecifier::Named { local, imported } => {
+                                // 'import { foo as bar }' → local="bar", imported=Some("foo")
+                                // 'import { foo }' → local="foo", imported=None
+                                let original = imported.as_deref().unwrap_or(local);
+                                // If the original name is registered (from dep lowering), alias it
+                                if let Some(&idx) = self.func_indices.get(original) {
+                                    if local != original {
+                                        self.func_indices.insert(local.clone(), idx);
+                                    }
+                                }
+                            }
+                            ImportSpecifier::Default(local) => {
+                                // Check if any dep exported a default function
+                                // For now, skip — default exports require more handling
+                                let _ = local;
+                            }
+                            ImportSpecifier::Namespace(_) => {
+                                // Namespace imports can't be directly called as functions
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Step 3: Lower the entry module using standard lower_module
+        // Since func_idx now starts from max(existing indices) + 1,
+        // the entry module's own functions will get indices after dep functions.
+        // Dep function indices (0..dep_count) are already registered in func_indices.
+        let dep_count = dep_functions.len();
+
+        let entry_module = graph
+            .modules
+            .get(&entry_canonical)
+            .expect("Entry module not found in graph");
+        let mut entry_ir = self.lower_module(entry_module);
+
+        // Step 4: Prepend dep functions to produce the merged module
+        if dep_count > 0 {
+            let mut merged_functions = dep_functions;
+            merged_functions.append(&mut entry_ir.functions);
+            entry_ir.functions = merged_functions;
+            entry_ir.entry_function += dep_count;
+        }
+
+        entry_ir
+    }
+
     fn reset_for_function(&mut self) {
         self.next_reg = 0;
         self.next_block = 0;
@@ -499,6 +670,7 @@ impl IRBuilder {
 
     fn lower_function(&mut self, func: &TypedFnDecl) -> IRFunction {
         self.reset_for_function();
+        self.current_is_async = func.is_async;
 
         let entry_block = self.new_block("entry");
         self.current_block = entry_block;
@@ -580,13 +752,41 @@ impl IRBuilder {
                 if let Some(ref init) = var.init {
                     let val = self.lower_expr(init);
                     self.emit(IRInst::StoreLocal { slot, src: val });
+                    // Propagate class type from register to variable name
+                    if let Some(cls) = self.reg_class_type.get(&val.0).cloned() {
+                        self.var_class_type.insert(var.name.clone(), cls);
+                    }
                 }
             }
             TypedStatement::ExprStmt(expr) => {
                 let _ = self.lower_expr(expr);
             }
             TypedStatement::Return(ret) => {
-                let val = ret.as_ref().map(|e| self.lower_expr(e));
+                let val = ret.as_ref().map(|e| {
+                    let v = self.lower_expr(e);
+                    if self.current_is_async {
+                        // Wrap return value in Promise.resolve for async functions
+                        let builtin_name = "Promise.resolve".to_string();
+                        let idx = if let Some(&idx) = self.builtin_indices.get(&builtin_name) {
+                            idx
+                        } else {
+                            let idx = self.func_indices.len() as u32
+                                + 1
+                                + self.builtin_indices.len() as u32;
+                            self.builtin_indices.insert(builtin_name, idx);
+                            idx
+                        };
+                        let dst = self.alloc_reg();
+                        self.emit(IRInst::CallDirect {
+                            dst,
+                            func_idx: idx,
+                            args: vec![v],
+                        });
+                        dst
+                    } else {
+                        v
+                    }
+                });
                 self.emit(IRInst::Return { value: val });
             }
             TypedStatement::If(if_stmt) => {
@@ -1030,15 +1230,24 @@ impl IRBuilder {
                 if let TypedExpr::MemberAccess { object, property } = callee.as_ref() {
                     if let TypedExpr::Identifier(obj_name) = object.as_ref() {
                         let builtin_name = format!("{}.{}", obj_name, property);
-                        if obj_name == "console" || obj_name == "Math" {
+                        if obj_name == "console"
+                            || obj_name == "Math"
+                            || obj_name == "Object"
+                            || obj_name == "JSON"
+                            || obj_name == "Array"
+                            || obj_name == "Date"
+                            || obj_name == "Number"
+                            || obj_name == "String"
+                            || obj_name == "Promise"
+                        {
                             let func_idx =
                                 if let Some(&idx) = self.builtin_indices.get(&builtin_name) {
                                     idx
                                 } else {
-                                    // Index: named_funcs + entry(1) + deferred_closures + Nth builtin
+                                    // Index: named_funcs + entry(1) + Nth builtin
+                                    // NOTE: deferred_closures offset is added in fixup pass
                                     let idx = self.func_indices.len() as u32
                                         + 1
-                                        + self.deferred_closures.len() as u32
                                         + self.builtin_indices.len() as u32;
                                     self.builtin_indices.insert(builtin_name.clone(), idx);
                                     idx
@@ -1054,19 +1263,153 @@ impl IRBuilder {
                     }
                 }
 
+                // Check for .call(), .apply(), .bind() on function values
+                if let TypedExpr::MemberAccess { object, property } = callee.as_ref() {
+                    if property == "call" || property == "apply" || property == "bind" {
+                        if property == "call" {
+                            // fn.call(thisArg, arg1, arg2, ...) → skip thisArg, pass rest
+                            let call_args = if arg_regs.len() > 1 {
+                                arg_regs[1..].to_vec()
+                            } else {
+                                vec![]
+                            };
+                            // Check if target is a known named function
+                            if let TypedExpr::Identifier(name) = object.as_ref() {
+                                if let Some(&idx) = self.func_indices.get(name) {
+                                    let dst = self.alloc_reg();
+                                    self.emit(IRInst::CallDirect {
+                                        dst,
+                                        func_idx: idx,
+                                        args: call_args,
+                                    });
+                                    return dst;
+                                }
+                            }
+                            // Fallback: closure call
+                            let fn_reg = self.lower_expr(object);
+                            let dst = self.alloc_reg();
+                            self.emit(IRInst::Call {
+                                dst,
+                                callee: fn_reg,
+                                args: call_args,
+                            });
+                            return dst;
+                        } else if property == "apply" {
+                            // fn.apply(thisArg, argsArray) → simplified: call with no extra args
+                            if let TypedExpr::Identifier(name) = object.as_ref() {
+                                if let Some(&idx) = self.func_indices.get(name) {
+                                    let dst = self.alloc_reg();
+                                    self.emit(IRInst::CallDirect {
+                                        dst,
+                                        func_idx: idx,
+                                        args: vec![],
+                                    });
+                                    return dst;
+                                }
+                            }
+                            let fn_reg = self.lower_expr(object);
+                            let dst = self.alloc_reg();
+                            self.emit(IRInst::Call {
+                                dst,
+                                callee: fn_reg,
+                                args: vec![],
+                            });
+                            return dst;
+                        } else {
+                            // .bind(thisArg) → create a closure wrapping the function
+                            if let TypedExpr::Identifier(name) = object.as_ref() {
+                                if let Some(&idx) = self.func_indices.get(name) {
+                                    let dst = self.alloc_reg();
+                                    self.emit(IRInst::MakeClosure {
+                                        dst,
+                                        func_idx: idx,
+                                        captures: vec![],
+                                    });
+                                    return dst;
+                                }
+                            }
+                            // For closures, return as-is
+                            let fn_reg = self.lower_expr(object);
+                            return fn_reg;
+                        }
+                    }
+
+                    // Check for .then(), .catch(), .finally() on promise values
+                    if property == "then" || property == "catch" || property == "finally" {
+                        let obj_reg = self.lower_expr(object);
+                        let builtin_name = format!("Promise.{}", property);
+                        let idx = if let Some(&idx) = self.builtin_indices.get(&builtin_name) {
+                            idx
+                        } else {
+                            let idx = self.func_indices.len() as u32
+                                + 1
+                                + self.builtin_indices.len() as u32;
+                            self.builtin_indices.insert(builtin_name.clone(), idx);
+                            idx
+                        };
+                        // promise.then(callback) → CallDirect(Promise.then, [obj, callback])
+                        let mut call_args = vec![obj_reg];
+                        call_args.extend(arg_regs.iter().take(1)); // first arg is the callback
+                        let dst = self.alloc_reg();
+                        self.emit(IRInst::CallDirect {
+                            dst,
+                            func_idx: idx,
+                            args: call_args,
+                        });
+                        return dst;
+                    }
+                }
+
                 // Check if it's an instance method call (obj.method())
                 // Look for ClassName.method in func_indices
                 if let TypedExpr::MemberAccess { object, property } = callee.as_ref() {
-                    // Try all registered class methods
+                    let obj_reg = self.lower_expr(object);
+
+                    // Try to find the method using the known class type
                     let mut found = None;
-                    for (key, &idx) in &self.func_indices {
-                        if key.ends_with(&format!(".{}", property)) {
-                            found = Some(idx);
-                            break;
+
+                    // First: check if we know the class type of this register
+                    if let Some(class_name) = self.reg_class_type.get(&obj_reg.0).cloned() {
+                        // Walk the class hierarchy: Dog -> Animal -> ...
+                        let mut current = Some(class_name);
+                        while let Some(ref cls) = current {
+                            let method_key = format!("{}.{}", cls, property);
+                            if let Some(&idx) = self.func_indices.get(&method_key) {
+                                found = Some(idx);
+                                break;
+                            }
+                            current = self.super_classes.get(cls).cloned();
                         }
                     }
+
+                    // Fallback: check variable name for known class type
+                    if found.is_none() {
+                        if let TypedExpr::Identifier(name) = object.as_ref() {
+                            if let Some(class_name) = self.var_class_type.get(name).cloned() {
+                                let mut current = Some(class_name);
+                                while let Some(ref cls) = current {
+                                    let method_key = format!("{}.{}", cls, property);
+                                    if let Some(&idx) = self.func_indices.get(&method_key) {
+                                        found = Some(idx);
+                                        break;
+                                    }
+                                    current = self.super_classes.get(cls).cloned();
+                                }
+                            }
+                        }
+                    }
+
+                    // Last fallback: find any method with this name
+                    if found.is_none() {
+                        for (key, &idx) in &self.func_indices {
+                            if key.ends_with(&format!(".{}", property)) {
+                                found = Some(idx);
+                                break;
+                            }
+                        }
+                    }
+
                     if let Some(func_idx) = found {
-                        let obj_reg = self.lower_expr(object);
                         let dst = self.alloc_reg();
                         // Pass obj as first arg (becomes `this`)
                         let mut method_args = vec![obj_reg];
@@ -1182,8 +1525,41 @@ impl IRBuilder {
                 self.lower_expr(expr)
             }
             TypedExpr::Await(inner) => {
-                // Lower await as a call to the async runtime (simplified)
-                self.lower_expr(inner)
+                // Lower await: call __await(promise) → extract resolved value
+                eprintln!(
+                    "[IR Await] lowering await expression, current_block={}",
+                    self.current_block
+                );
+                let inner_reg = self.lower_expr(inner);
+                eprintln!(
+                    "[IR Await] inner_reg={:?}, current_block={}",
+                    inner_reg, self.current_block
+                );
+                let builtin_name = "__await".to_string();
+                let idx = if let Some(&idx) = self.builtin_indices.get(&builtin_name) {
+                    idx
+                } else {
+                    let idx =
+                        self.func_indices.len() as u32 + 1 + self.builtin_indices.len() as u32;
+                    self.builtin_indices.insert(builtin_name, idx);
+                    idx
+                };
+                let dst = self.alloc_reg();
+                eprintln!("[IR Await] emitting CallDirect __await idx={} dst={:?} args=[{:?}] to block={}", idx, dst, inner_reg, self.current_block);
+                eprintln!(
+                    "[IR Await] block has {} instructions before emit",
+                    self.blocks[self.current_block as usize].instructions.len()
+                );
+                self.emit(IRInst::CallDirect {
+                    dst,
+                    func_idx: idx,
+                    args: vec![inner_reg],
+                });
+                eprintln!(
+                    "[IR Await] block has {} instructions after emit",
+                    self.blocks[self.current_block as usize].instructions.len()
+                );
+                dst
             }
             TypedExpr::Spread(inner) => self.lower_expr(inner),
             TypedExpr::OptionalChain { object, property } => {
@@ -1242,11 +1618,12 @@ impl IRBuilder {
                     "<anonymous>".to_string()
                 };
 
-                // Create the instance
+                // Create the instance and track its class type
                 self.emit(IRInst::NewInstance {
                     dst,
                     class_name: class_name.clone(),
                 });
+                self.reg_class_type.insert(dst.0, class_name.clone());
 
                 // Call the constructor if known
                 if let Some(&ctor_idx) = self.class_constructors.get(&class_name) {
@@ -1267,8 +1644,20 @@ impl IRBuilder {
             TypedExpr::JSXElement(jsx) => self.lower_jsx_element(jsx),
             TypedExpr::JSXFragment(children) => self.lower_jsx_fragment(children),
 
+            TypedExpr::ComputedAccess { object, index } => {
+                let obj = self.lower_expr(object);
+                let idx = self.lower_expr(index);
+                let dst = self.alloc_reg();
+                self.emit(IRInst::GetIndex {
+                    dst,
+                    object: obj,
+                    index: idx,
+                });
+                dst
+            }
+
             _ => {
-                // Computed access, object patterns, unsupported
+                // Object patterns, unsupported
                 let dst = self.alloc_reg();
                 self.emit(IRInst::ConstNull { dst });
                 dst
@@ -1340,10 +1729,7 @@ impl IRBuilder {
             idx
         } else {
             // Index: named_funcs + entry(1) + deferred_closures + Nth builtin
-            let idx = self.func_indices.len() as u32
-                + 1
-                + self.deferred_closures.len() as u32
-                + self.builtin_indices.len() as u32;
+            let idx = self.func_indices.len() as u32 + 1 + self.builtin_indices.len() as u32;
             self.builtin_indices.insert(create_name.clone(), idx);
             idx
         };
@@ -1373,10 +1759,7 @@ impl IRBuilder {
         let func_idx = if let Some(&idx) = self.builtin_indices.get(&create_name) {
             idx
         } else {
-            let idx = self.func_indices.len() as u32
-                + 1
-                + self.deferred_closures.len() as u32
-                + self.builtin_indices.len() as u32;
+            let idx = self.func_indices.len() as u32 + 1 + self.builtin_indices.len() as u32;
             self.builtin_indices.insert(create_name.clone(), idx);
             idx
         };
@@ -1517,15 +1900,15 @@ impl IRBuilder {
                 let rhs_block = self.new_block("and_rhs");
 
                 // Branch on lhs: truthy → evaluate rhs, falsy → use lhs
+                // Set default result to lhs (before branch)
+                self.emit(IRInst::Mov { dst, src: lhs });
                 self.emit(IRInst::BranchIf {
                     cond: lhs,
                     then_block: rhs_block,
                     else_block: result_block,
                 });
-                // For now, simplified: store lhs into dst
-                self.emit(IRInst::Mov { dst, src: lhs });
 
-                // rhs block
+                // rhs block: lhs was falsy, so result = rhs
                 self.current_block = rhs_block;
                 self.emit(IRInst::Mov { dst, src: rhs });
                 self.emit(IRInst::Jump {
@@ -1539,13 +1922,15 @@ impl IRBuilder {
                 let result_block = self.new_block("or_result");
                 let rhs_block = self.new_block("or_rhs");
 
+                // Set default result to lhs (before branch)
+                self.emit(IRInst::Mov { dst, src: lhs });
                 self.emit(IRInst::BranchIf {
                     cond: lhs,
                     then_block: result_block,
                     else_block: rhs_block,
                 });
-                self.emit(IRInst::Mov { dst, src: lhs });
 
+                // rhs block: lhs was falsy, so result = rhs
                 self.current_block = rhs_block;
                 self.emit(IRInst::Mov { dst, src: rhs });
                 self.emit(IRInst::Jump {
@@ -1569,13 +1954,15 @@ impl IRBuilder {
                 let rhs_block = self.new_block("nullish_rhs");
                 let result_block = self.new_block("nullish_result");
 
+                // Set default result to lhs (before branch)
+                self.emit(IRInst::Mov { dst, src: lhs });
                 self.emit(IRInst::BranchIf {
                     cond: is_null,
                     then_block: rhs_block,
                     else_block: result_block,
                 });
-                self.emit(IRInst::Mov { dst, src: lhs });
 
+                // rhs block: lhs was null, so result = rhs
                 self.current_block = rhs_block;
                 self.emit(IRInst::Mov { dst, src: rhs });
                 self.emit(IRInst::Jump {

@@ -512,14 +512,11 @@ fn cmd_run(path: &PathBuf, native: bool) -> Result<()> {
 
     if native {
         // ─── Native JIT path ─────────────────────────────────
-        let source = std::fs::read_to_string(path)?;
-        let module = tsac_parser::parser::parse_source(&source, path)?;
-
         let graph = tsac_parser::resolver::ModuleGraph::build(path)?;
         let registry = tsac_parser::registry::TypeRegistry::from_module_graph(&graph);
 
         let mut builder = tsac_ir::IRBuilder::with_registry(&registry);
-        let mut ir_module = builder.lower_module(&module);
+        let mut ir_module = builder.lower_module_graph(&graph, path);
 
         let before_count = ir_module.instruction_count();
         tsac_ir::opt::optimize(&mut ir_module);
@@ -570,14 +567,11 @@ fn cmd_run(path: &PathBuf, native: bool) -> Result<()> {
         tsac_vm::load_tbc(&bytes).map_err(|e| anyhow::anyhow!("{}", e))?
     } else {
         // JIT compile: parse → IR → bytecode (in-memory)
-        let source = std::fs::read_to_string(path)?;
-        let module = tsac_parser::parser::parse_source(&source, path)?;
-
         let graph = tsac_parser::resolver::ModuleGraph::build(path)?;
         let registry = tsac_parser::registry::TypeRegistry::from_module_graph(&graph);
 
         let mut builder = tsac_ir::IRBuilder::with_registry(&registry);
-        let mut ir_module = builder.lower_module(&module);
+        let mut ir_module = builder.lower_module_graph(&graph, path);
 
         let before_count = ir_module.instruction_count();
         tsac_ir::opt::optimize(&mut ir_module);

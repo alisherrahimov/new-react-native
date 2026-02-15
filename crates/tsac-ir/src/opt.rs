@@ -14,8 +14,12 @@ pub fn optimize(module: &mut IRModule) {
     for func in &mut module.functions {
         constant_fold(func);
         constant_propagate(func);
+        strength_reduce(func); // Pass 2.5: Strength reduction
+        licm(func); // Pass 3.5: Hoist loop-invariant code
         dead_code_eliminate(func);
     }
+    // Module-level pass: inline small leaf functions
+    inline_small_functions(module);
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -332,7 +336,600 @@ fn constant_propagate(func: &mut IRFunction) {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-// Pass 3: Dead Code Elimination
+// Pass 2.5: Strength Reduction
+// ═══════════════════════════════════════════════════════════════════════════
+
+/// Replace expensive operations with cheaper equivalents.
+///
+/// - `x * 2` → `x + x`
+/// - `x * 1` → `mov x`
+/// - `x * 0` → `const 0`
+/// - `x + 0` / `x - 0` → `mov x`
+/// - `x / 1` → `mov x`
+fn strength_reduce(func: &mut IRFunction) {
+    // First: collect all known constant values
+    let mut const_vals: HashMap<Reg, f64> = HashMap::new();
+    for block in &func.blocks {
+        for inst in &block.instructions {
+            match inst {
+                IRInst::ConstF64 { dst, value } => {
+                    const_vals.insert(*dst, *value);
+                }
+                IRInst::ConstI32 { dst, value } => {
+                    const_vals.insert(*dst, *value as f64);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // Apply strength reductions
+    for block in &mut func.blocks {
+        for inst in &mut block.instructions {
+            match inst {
+                IRInst::Mul { dst, lhs, rhs, ty } => {
+                    // x * 2 → x + x
+                    if let Some(&v) = const_vals.get(rhs) {
+                        if v == 2.0 {
+                            *inst = IRInst::Add {
+                                dst: *dst,
+                                lhs: *lhs,
+                                rhs: *lhs,
+                                ty: ty.clone(),
+                            };
+                            continue;
+                        }
+                        if v == 1.0 {
+                            *inst = IRInst::Mov {
+                                dst: *dst,
+                                src: *lhs,
+                            };
+                            continue;
+                        }
+                        if v == 0.0 {
+                            *inst = IRInst::ConstF64 {
+                                dst: *dst,
+                                value: 0.0,
+                            };
+                            continue;
+                        }
+                    }
+                    // 2 * x → x + x
+                    if let Some(&v) = const_vals.get(lhs) {
+                        if v == 2.0 {
+                            *inst = IRInst::Add {
+                                dst: *dst,
+                                lhs: *rhs,
+                                rhs: *rhs,
+                                ty: ty.clone(),
+                            };
+                            continue;
+                        }
+                        if v == 1.0 {
+                            *inst = IRInst::Mov {
+                                dst: *dst,
+                                src: *rhs,
+                            };
+                            continue;
+                        }
+                        if v == 0.0 {
+                            *inst = IRInst::ConstF64 {
+                                dst: *dst,
+                                value: 0.0,
+                            };
+                            continue;
+                        }
+                    }
+                }
+                IRInst::Div { dst, lhs, rhs, .. } => {
+                    if let Some(&v) = const_vals.get(rhs) {
+                        if v == 1.0 {
+                            *inst = IRInst::Mov {
+                                dst: *dst,
+                                src: *lhs,
+                            };
+                            continue;
+                        }
+                    }
+                }
+                IRInst::Add { dst, lhs, rhs, .. } => {
+                    if let Some(&v) = const_vals.get(rhs) {
+                        if v == 0.0 {
+                            *inst = IRInst::Mov {
+                                dst: *dst,
+                                src: *lhs,
+                            };
+                            continue;
+                        }
+                    }
+                    if let Some(&v) = const_vals.get(lhs) {
+                        if v == 0.0 {
+                            *inst = IRInst::Mov {
+                                dst: *dst,
+                                src: *rhs,
+                            };
+                            continue;
+                        }
+                    }
+                }
+                IRInst::Sub { dst, lhs, rhs, .. } => {
+                    if let Some(&v) = const_vals.get(rhs) {
+                        if v == 0.0 {
+                            *inst = IRInst::Mov {
+                                dst: *dst,
+                                src: *lhs,
+                            };
+                            continue;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Pass 3.25: Function Inlining (small leaf functions)
+// ═══════════════════════════════════════════════════════════════════════════
+
+const MAX_INLINE_INSTRUCTIONS: usize = 15;
+
+/// Inline small leaf functions at their call sites.
+///
+/// A function is inlineable if:
+///   - It has exactly one basic block
+///   - It has ≤ MAX_INLINE_INSTRUCTIONS instructions
+///   - It contains no calls (leaf function)
+///   - It's not the entry function
+fn inline_small_functions(module: &mut IRModule) {
+    // Step 1: Identify inlineable functions
+    let mut inlineable: HashSet<u32> = HashSet::new();
+    for (idx, func) in module.functions.iter().enumerate() {
+        if idx == module.entry_function {
+            continue;
+        }
+        // Exclude builtin stubs (console.log, Math.*, Promise.*, etc.)
+        if func.name.contains('.') {
+            continue;
+        }
+        // Exclude runtime builtins like __await, __drain_microtasks
+        if func.name.starts_with("__") {
+            continue;
+        }
+        // Exclude stub functions (single Return instruction with "stub" label)
+        if func.blocks.len() == 1 && func.blocks[0].label == "stub" {
+            continue;
+        }
+        if func.blocks.len() != 1 {
+            continue;
+        }
+        let block = &func.blocks[0];
+        if block.instructions.len() > MAX_INLINE_INSTRUCTIONS {
+            continue;
+        }
+        // Exclude functions that use calls, locals, or closures
+        let has_unsafe_ops = block.instructions.iter().any(|inst| {
+            matches!(
+                inst,
+                IRInst::Call { .. }
+                    | IRInst::CallDirect { .. }
+                    | IRInst::CallMethod { .. }
+                    | IRInst::LoadLocal { .. }
+                    | IRInst::StoreLocal { .. }
+                    | IRInst::MakeClosure { .. }
+                    | IRInst::GetCapture { .. }
+            )
+        });
+        if has_unsafe_ops {
+            continue;
+        }
+        inlineable.insert(idx as u32);
+    }
+
+    if inlineable.is_empty() {
+        return;
+    }
+
+    // Step 2: Clone inlineable function bodies (to avoid borrow issues)
+    let inline_bodies: HashMap<u32, (Vec<(String, crate::IRType)>, Vec<IRInst>)> = inlineable
+        .iter()
+        .map(|&idx| {
+            let func = &module.functions[idx as usize];
+            (
+                idx,
+                (func.params.clone(), func.blocks[0].instructions.clone()),
+            )
+        })
+        .collect();
+
+    // Step 3: For each function, expand CallDirect to inlineable functions
+    for func in &mut module.functions {
+        // Find max register used in this function
+        let mut max_reg: u32 = 0;
+        for block in &func.blocks {
+            for inst in &block.instructions {
+                if let Some(dst) = inst_dst(inst) {
+                    max_reg = max_reg.max(dst.0 + 1);
+                }
+                // Also check source regs
+                let mut used = HashSet::new();
+                collect_inst_uses(inst, &mut used);
+                for r in &used {
+                    max_reg = max_reg.max(r.0 + 1);
+                }
+            }
+        }
+
+        let mut any_inlined = false;
+
+        for block in &mut func.blocks {
+            let mut new_insts: Vec<IRInst> = Vec::new();
+            for inst in block.instructions.drain(..) {
+                if let IRInst::CallDirect {
+                    dst,
+                    func_idx,
+                    ref args,
+                } = inst
+                {
+                    if let Some((params, body)) = inline_bodies.get(&func_idx) {
+                        // Inline this call!
+                        let reg_offset = max_reg;
+                        max_reg += 100; // Reserve space for inlined regs
+
+                        // Map parameter regs to argument regs
+                        // In single-block functions, params are typically regs 0..N
+                        for (i, arg) in args.iter().enumerate() {
+                            if i < params.len() {
+                                new_insts.push(IRInst::Mov {
+                                    dst: Reg(reg_offset + i as u32),
+                                    src: *arg,
+                                });
+                            }
+                        }
+
+                        // Copy body instructions with register renaming
+                        for body_inst in body {
+                            match body_inst {
+                                IRInst::Return {
+                                    value: Some(ret_reg),
+                                } => {
+                                    // Map return value to the call destination
+                                    new_insts.push(IRInst::Mov {
+                                        dst,
+                                        src: rename_reg(ret_reg, reg_offset),
+                                    });
+                                }
+                                IRInst::Return { value: None } => {
+                                    // void return — set dst to null
+                                    new_insts.push(IRInst::ConstNull { dst });
+                                }
+                                other => {
+                                    new_insts.push(rename_inst(other, reg_offset));
+                                }
+                            }
+                        }
+                        any_inlined = true;
+                        continue;
+                    }
+                }
+                new_insts.push(inst);
+            }
+            block.instructions = new_insts;
+        }
+
+        // If we inlined anything, bump the local count to accommodate new regs
+        if any_inlined {
+            func.local_count = func.local_count.max(max_reg);
+        }
+    }
+}
+
+/// Rename a register by adding an offset.
+fn rename_reg(reg: &Reg, offset: u32) -> Reg {
+    Reg(reg.0 + offset)
+}
+
+/// Rename all registers in an instruction by adding an offset.
+fn rename_inst(inst: &IRInst, offset: u32) -> IRInst {
+    let r = |reg: &Reg| Reg(reg.0 + offset);
+    match inst {
+        IRInst::ConstI32 { dst, value } => IRInst::ConstI32 {
+            dst: r(dst),
+            value: *value,
+        },
+        IRInst::ConstF64 { dst, value } => IRInst::ConstF64 {
+            dst: r(dst),
+            value: *value,
+        },
+        IRInst::ConstBool { dst, value } => IRInst::ConstBool {
+            dst: r(dst),
+            value: *value,
+        },
+        IRInst::ConstStr { dst, value } => IRInst::ConstStr {
+            dst: r(dst),
+            value: value.clone(),
+        },
+        IRInst::ConstNull { dst } => IRInst::ConstNull { dst: r(dst) },
+        IRInst::Mov { dst, src } => IRInst::Mov {
+            dst: r(dst),
+            src: r(src),
+        },
+        IRInst::Add { dst, lhs, rhs, ty } => IRInst::Add {
+            dst: r(dst),
+            lhs: r(lhs),
+            rhs: r(rhs),
+            ty: ty.clone(),
+        },
+        IRInst::Sub { dst, lhs, rhs, ty } => IRInst::Sub {
+            dst: r(dst),
+            lhs: r(lhs),
+            rhs: r(rhs),
+            ty: ty.clone(),
+        },
+        IRInst::Mul { dst, lhs, rhs, ty } => IRInst::Mul {
+            dst: r(dst),
+            lhs: r(lhs),
+            rhs: r(rhs),
+            ty: ty.clone(),
+        },
+        IRInst::Div { dst, lhs, rhs, ty } => IRInst::Div {
+            dst: r(dst),
+            lhs: r(lhs),
+            rhs: r(rhs),
+            ty: ty.clone(),
+        },
+        IRInst::Mod { dst, lhs, rhs, ty } => IRInst::Mod {
+            dst: r(dst),
+            lhs: r(lhs),
+            rhs: r(rhs),
+            ty: ty.clone(),
+        },
+        IRInst::CmpEq { dst, lhs, rhs } => IRInst::CmpEq {
+            dst: r(dst),
+            lhs: r(lhs),
+            rhs: r(rhs),
+        },
+        IRInst::CmpNeq { dst, lhs, rhs } => IRInst::CmpNeq {
+            dst: r(dst),
+            lhs: r(lhs),
+            rhs: r(rhs),
+        },
+        IRInst::CmpLt { dst, lhs, rhs } => IRInst::CmpLt {
+            dst: r(dst),
+            lhs: r(lhs),
+            rhs: r(rhs),
+        },
+        IRInst::CmpLte { dst, lhs, rhs } => IRInst::CmpLte {
+            dst: r(dst),
+            lhs: r(lhs),
+            rhs: r(rhs),
+        },
+        IRInst::CmpGt { dst, lhs, rhs } => IRInst::CmpGt {
+            dst: r(dst),
+            lhs: r(lhs),
+            rhs: r(rhs),
+        },
+        IRInst::CmpGte { dst, lhs, rhs } => IRInst::CmpGte {
+            dst: r(dst),
+            lhs: r(lhs),
+            rhs: r(rhs),
+        },
+        IRInst::Not { dst, operand } => IRInst::Not {
+            dst: r(dst),
+            operand: r(operand),
+        },
+        IRInst::Neg { dst, operand, ty } => IRInst::Neg {
+            dst: r(dst),
+            operand: r(operand),
+            ty: ty.clone(),
+        },
+        IRInst::StrConcat { dst, lhs, rhs } => IRInst::StrConcat {
+            dst: r(dst),
+            lhs: r(lhs),
+            rhs: r(rhs),
+        },
+        IRInst::TypeOf { dst, operand } => IRInst::TypeOf {
+            dst: r(dst),
+            operand: r(operand),
+        },
+        IRInst::LoadLocal { dst, slot } => IRInst::LoadLocal {
+            dst: r(dst),
+            slot: *slot,
+        },
+        IRInst::StoreLocal { slot, src } => IRInst::StoreLocal {
+            slot: *slot,
+            src: r(src),
+        },
+        IRInst::Nop => IRInst::Nop,
+        // Don't inline instructions we can't rename (calls, branches, etc.)
+        other => other.clone(),
+    }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Pass 3.5: Loop-Invariant Code Motion (LICM)
+// ═══════════════════════════════════════════════════════════════════════════
+
+/// LICM: Hoist loop-invariant instructions out of loop bodies.
+///
+/// Detects natural loops via back-edges, identifies instructions whose results
+/// don't change across iterations (constants, pure ops on outer values), and
+/// moves them to the preheader block.
+fn licm(func: &mut IRFunction) {
+    if func.blocks.len() < 3 {
+        return; // Need at least preheader + header + body
+    }
+
+    // Step 1: Find back-edges (Jump from block B to earlier block H means H is a loop header)
+    let mut loops: Vec<(usize, usize)> = Vec::new(); // (header_block, body_block_with_backedge)
+    for (block_idx, block) in func.blocks.iter().enumerate() {
+        for inst in &block.instructions {
+            if let IRInst::Jump { target } = inst {
+                let t = *target as usize;
+                if t <= block_idx && t < func.blocks.len() {
+                    loops.push((t, block_idx));
+                }
+            }
+        }
+    }
+
+    if loops.is_empty() {
+        return;
+    }
+
+    // Step 2: For each loop, find all blocks in the loop body
+    for (header, backedge_src) in &loops {
+        let header = *header;
+        let backedge_src = *backedge_src;
+
+        // Simple heuristic: loop body is all blocks from header to backedge_src (inclusive)
+        let loop_blocks: HashSet<usize> = (header..=backedge_src).collect();
+
+        // Step 3: Collect all registers defined inside the loop
+        let mut loop_defs: HashSet<Reg> = HashSet::new();
+        for &bi in &loop_blocks {
+            if bi < func.blocks.len() {
+                for inst in &func.blocks[bi].instructions {
+                    if let Some(dst) = inst_dst(inst) {
+                        loop_defs.insert(dst);
+                    }
+                }
+            }
+        }
+
+        // Step 4: Find loop-invariant instructions (fixed-point)
+        let mut invariant: HashSet<Reg> = HashSet::new();
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for &bi in &loop_blocks {
+                if bi >= func.blocks.len() {
+                    continue;
+                }
+                for inst in &func.blocks[bi].instructions {
+                    if let Some(dst) = inst_dst(inst) {
+                        if invariant.contains(&dst) {
+                            continue; // Already marked
+                        }
+                        if is_loop_invariant(inst, &loop_defs, &invariant) {
+                            invariant.insert(dst);
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        if invariant.is_empty() {
+            continue;
+        }
+
+        // Step 5: Find the preheader block (the block that jumps to the header)
+        // The preheader is the block just before the header that has a Jump to header
+        let mut preheader = None;
+        if header > 0 {
+            let prev = header - 1;
+            if prev < func.blocks.len() {
+                for inst in &func.blocks[prev].instructions {
+                    if let IRInst::Jump { target } = inst {
+                        if *target as usize == header {
+                            preheader = Some(prev);
+                        }
+                    }
+                }
+            }
+        }
+
+        let preheader = match preheader {
+            Some(p) => p,
+            None => continue, // Can't hoist without a preheader
+        };
+
+        // Step 6: Hoist invariant instructions to preheader (insert before the Jump)
+        let mut hoisted: Vec<IRInst> = Vec::new();
+        for &bi in &loop_blocks {
+            if bi >= func.blocks.len() {
+                continue;
+            }
+            func.blocks[bi].instructions.retain(|inst| {
+                if let Some(dst) = inst_dst(inst) {
+                    if invariant.contains(&dst) && !has_side_effects(inst) {
+                        hoisted.push(inst.clone());
+                        return false; // Remove from loop body
+                    }
+                }
+                true
+            });
+        }
+
+        // Insert hoisted instructions before the last instruction (Jump) in preheader
+        if !hoisted.is_empty() {
+            let insert_pos = func.blocks[preheader].instructions.len().saturating_sub(1);
+            for (i, inst) in hoisted.into_iter().enumerate() {
+                func.blocks[preheader]
+                    .instructions
+                    .insert(insert_pos + i, inst);
+            }
+        }
+    }
+}
+
+/// Check if an instruction is loop-invariant.
+/// An instruction is invariant if:
+///   - It's a constant (no operands)
+///   - It's a pure computation whose operands are all defined outside the loop or are themselves invariant
+fn is_loop_invariant(inst: &IRInst, loop_defs: &HashSet<Reg>, invariant: &HashSet<Reg>) -> bool {
+    // Side-effecting instructions are never invariant
+    if has_side_effects(inst) {
+        return false;
+    }
+
+    match inst {
+        // Constants are always invariant
+        IRInst::ConstI32 { .. }
+        | IRInst::ConstF64 { .. }
+        | IRInst::ConstBool { .. }
+        | IRInst::ConstStr { .. }
+        | IRInst::ConstNull { .. } => true,
+
+        // Pure arithmetic — invariant if operands are outside loop or invariant
+        IRInst::Add { lhs, rhs, .. }
+        | IRInst::Sub { lhs, rhs, .. }
+        | IRInst::Mul { lhs, rhs, .. }
+        | IRInst::Div { lhs, rhs, .. }
+        | IRInst::Mod { lhs, rhs, .. }
+        | IRInst::CmpEq { lhs, rhs, .. }
+        | IRInst::CmpNeq { lhs, rhs, .. }
+        | IRInst::CmpLt { lhs, rhs, .. }
+        | IRInst::CmpLte { lhs, rhs, .. }
+        | IRInst::CmpGt { lhs, rhs, .. }
+        | IRInst::CmpGte { lhs, rhs, .. }
+        | IRInst::StrConcat { lhs, rhs, .. } => {
+            operand_invariant(lhs, loop_defs, invariant)
+                && operand_invariant(rhs, loop_defs, invariant)
+        }
+
+        IRInst::Not { operand, .. }
+        | IRInst::Neg { operand, .. }
+        | IRInst::TypeOf { operand, .. } => operand_invariant(operand, loop_defs, invariant),
+
+        IRInst::Mov { src, .. } => operand_invariant(src, loop_defs, invariant),
+
+        // LoadLocal is NOT invariant (locals can be modified by StoreLocal in the loop)
+        // Phi, GetField, GetIndex, calls are NOT invariant
+        _ => false,
+    }
+}
+
+/// An operand (register) is "invariant" if it's not defined inside the loop,
+/// or it IS defined inside the loop but has been marked as invariant.
+fn operand_invariant(reg: &Reg, loop_defs: &HashSet<Reg>, invariant: &HashSet<Reg>) -> bool {
+    !loop_defs.contains(reg) || invariant.contains(reg)
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Pass 4: Dead Code Elimination
 // ═══════════════════════════════════════════════════════════════════════════
 
 /// Dead code elimination: remove unreachable blocks and unused instructions.
